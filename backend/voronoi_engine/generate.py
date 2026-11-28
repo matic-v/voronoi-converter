@@ -84,6 +84,9 @@ class GenerationResult:
         }
 
 
+KEEP_BLEND_VOXELS = 1.0  # blend between the pieces of a kept edge's polyline
+
+
 def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
              cache: MutableMapping[float, BodyField] | None = None,
              job: Job | None = None) -> GenerationResult:
@@ -142,7 +145,10 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
         segments = model_edges.segments_of(settings.keep_edges)
         keep_reach = member_reach(settings, h, edge_rounding_range(settings, min_h)[1])
         zero = np.zeros(len(segments))
-        keep_edges = make_evaluator(segments, zero, 0.0, h, margin=keep_reach)
+        # The edges are polylines of short pieces; the distance to the nearest piece
+        # creases at every joint (a ribbed strip along curved edges). A small blend
+        # joins the pieces smoothly; it applies in both grid and exact field.
+        keep_edges = make_evaluator(segments, zero, KEEP_BLEND_VOXELS * h, h, margin=keep_reach)
         to_edges = strut_field(grid, d, segments, zero, 0.0, evaluator=keep_edges, margin=keep_reach)
 
     if surface != "none":
@@ -262,7 +268,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
     gaps = None
     if mode == "final" and surface != "none":
         skin_layer = nominal * thickest + FILL_VOXELS * h + rounding + 2 * h
-        gaps = gap_fill.narrow_gaps(solid, (d < 0) & (d > -skin_layer))
+        gaps = gap_fill.narrow_gaps(solid, (d < 0) & (d > -skin_layer), h)
     solid = gap_fill.apply(solid, gaps, h)
     solid = np.maximum(solid, d)  # never outside the original envelope
 

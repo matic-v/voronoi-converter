@@ -5,14 +5,14 @@ tip of an opening, two struts passing close by) the space between them can be na
 than about two voxels. The grid cannot draw such a slot: it comes out as a torn, ragged
 seam that no smoothing can repair. The slot is closed instead.
 
-On the final grid, the material (field < 0) is closed morphologically along lines (the
-axes and face diagonals) with a radius of one voxel; the nodes that adds are the narrow
-gaps (material on opposite sides). Inside corners are not gaps and are left as they are.
-The gap nodes are blurred into a smooth field `g`, and a filler shape where `g` is above
-THRESHOLD is joined to the material with a blend of one voxel: it covers the gap and
-nothing beside it, so the material next to a gap does not swell. `g` is stored on the
-grid and interpolated, so the voxel construction and the exact field (smoothing) use
-the same values.
+On the final grid, a node is in a gap when it is empty but the material one node away
+on both opposite sides, along an axis or a face diagonal, is solid (a gap under two
+voxels). How deep in a
+gap it is follows the field values continuously (see narrow_gaps), is blurred into a
+smooth field `g`, and a filler shape where `g` is above THRESHOLD is joined to the
+material with a blend of one voxel: it covers the gap and nothing beside it, so the
+material next to a gap does not swell. `g` is stored on the grid and interpolated, so
+the voxel construction and the exact field (smoothing) use the same values.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage
 
-CLOSE_RADIUS_VOXELS = 1  # gaps up to twice this many voxels wide are closed
 BLUR_VOXELS = 1.0  # Gaussian sigma that turns the filled nodes into a smooth field
 THRESHOLD = 0.3  # the filler covers the nodes where the blurred gap field exceeds this
 
@@ -30,35 +29,44 @@ DIRECTIONS = [(1, 0, 0), (0, 1, 0), (0, 0, 1),
               (1, 1, 0), (1, -1, 0), (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1)]
 
 
-def _segment(direction, r: int) -> np.ndarray:
-    """A line of 2r+1 nodes through the centre of a (2r+1)^3 structure."""
-    out = np.zeros((2 * r + 1,) * 3, dtype=bool)
-    for k in range(-r, r + 1):
-        out[tuple(r + k * c for c in direction)] = True
-    return out
+def _shifted(padded: np.ndarray, offset, pad: int, shape) -> np.ndarray:
+    """The padded grid shifted by `offset` nodes, cut back to `shape`."""
+    return padded[tuple(slice(pad + o, pad + o + n) for o, n in zip(offset, shape))]
 
 
-def narrow_gaps(field: np.ndarray, inside: np.ndarray) -> np.ndarray | None:
+def narrow_gaps(field: np.ndarray, inside: np.ndarray, h: float) -> np.ndarray | None:
     """Smooth gap field `g` on the grid (float32, 0..1), or None if there is no gap.
     `inside`: nodes inside the part (gaps outside it are not filled).
 
-    A node is in a gap when material lies on both opposite sides of it within
-    CLOSE_RADIUS_VOXELS along one of DIRECTIONS (a closing along that line). An inside
-    corner, with material on two neighbouring sides only, is not a gap and stays sharp."""
+    A node is in a gap when it is empty but the material on both opposite sides of it,
+    one node away along one of DIRECTIONS, is solid (a gap under two voxels). How much:
+    the node's own value minus the larger of the two values beside it, in voxels (0 next
+    to a flat surface, about 1 in the middle of a one-voxel slot). The measure follows
+    the field continuously, so the filler has no staircase where a gap runs at a slant
+    through the grid (a yes/no gap mask had one, and its blur made the filler ripple).
+    Looking two nodes away also caught gaps up to 3 mm, whose filler formed whole
+    surfaces and made them lumpy."""
     material = field < 0
-    r = CLOSE_RADIUS_VOXELS
-    padded = np.pad(material, r + 1)
-    inner = tuple(slice(r + 1, -(r + 1)) for _ in range(3))
-    gap = np.zeros_like(material)
+    pad = 1
+    padded = np.pad(field, pad, constant_values=np.inf)
+    close = np.full(field.shape, np.inf, dtype=field.dtype)
     for direction in DIRECTIONS:
-        gap |= ndimage.binary_closing(padded, structure=_segment(direction, r))[inner]
-    gap &= ~material & inside
+        for k in (1,):
+            step = tuple(k * c for c in direction)
+            back = tuple(-k * c for c in direction)
+            close = np.minimum(close, np.maximum(_shifted(padded, step, pad, field.shape),
+                                                 _shifted(padded, back, pad, field.shape)))
+    del padded
     # Only nodes that share a face with material: a gap seen only across a diagonal can
     # make a filler speck that touches nothing (a loose fragment).
-    gap &= ndimage.binary_dilation(material)
-    if not gap.any():
+    candidate = ~material & inside & ndimage.binary_dilation(material) & (close < 0)
+    if not candidate.any():
         return None
-    return ndimage.gaussian_filter(gap.astype(np.float32), BLUR_VOXELS, mode="constant")
+    voxel = np.float32(h)
+    gapness = np.zeros(field.shape, dtype=np.float32)
+    gapness[candidate] = np.clip((np.minimum(field[candidate], voxel) - close[candidate]) / voxel,
+                                 0.0, 1.0)
+    return ndimage.gaussian_filter(gapness, BLUR_VOXELS, mode="constant")
 
 
 def apply(field: np.ndarray, gaps: np.ndarray | None, h: float) -> np.ndarray:
