@@ -285,13 +285,19 @@ def _simplify_patches(vertices, faces, epsilon, patch_faces, shift):
 
 
 def clean_up(vertices: np.ndarray, faces: np.ndarray, strength: str,
-             job: Job | None = None, tolerance_scale: float = 1.0,
-             ) -> tuple[np.ndarray, np.ndarray, CleanupReport]:
-    """`tolerance_scale` < 1 simplifies less (used to retry when a collapse left a defect)."""
+             job: Job | None = None, tolerance_scale: float = 1.0, report: bool = False,
+             ) -> tuple[np.ndarray, np.ndarray, CleanupReport | None]:
+    """`tolerance_scale` < 1 simplifies less (used to retry when a collapse left a defect).
+
+    With `report`, the third value counts triangles and fins before and after; counting
+    the fins measures every fold of the mesh twice (about 1.5 s on a 60 mm sphere), so
+    the pipeline, which does not show them, leaves it out (None)."""
     job = job or Job()
     s = STRENGTHS[strength]
-    report = CleanupReport(triangles_before=len(faces),
-                           fins_before=count_fins(vertices, faces, s.fin_angle))
+    summary = None
+    if report:
+        summary = CleanupReport(triangles_before=len(faces),
+                                fins_before=count_fins(vertices, faces, s.fin_angle))
     job.report(0.0, "Cleaning up: unfolding fins")
     vertices = unfold_fins(vertices, faces, s.fin_angle)
     if s.epsilon > 0:
@@ -299,7 +305,8 @@ def clean_up(vertices: np.ndarray, faces: np.ndarray, strength: str,
         vertices, faces = simplify(vertices, faces, s.epsilon * tolerance_scale)
         job.report(0.8, "Cleaning up: unfolding fins")
         vertices = unfold_fins(vertices, faces, s.fin_angle)
-    report.triangles_after = len(faces)
-    report.fins_after = count_fins(vertices, faces, s.fin_angle)
+    if summary is not None:
+        summary.triangles_after = len(faces)
+        summary.fins_after = count_fins(vertices, faces, s.fin_angle)
     job.report(1.0, "Cleaned up")
-    return vertices, faces, report
+    return vertices, faces, summary

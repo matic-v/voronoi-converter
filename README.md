@@ -102,6 +102,13 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   at least 2 voxels (for example 1.7 mm with Fine on a 160 mm part): a smaller rounding comes out as rows of
   thin, saw-toothed triangles. The same minimum applies to the Blend radius. The preview uses
   both as set (on its coarse grid the minimum would turn every joint into a blob).
+- **Skin thickness:** the skin (Shell thickness; Rib width for style B) is at least as thick
+  as set everywhere, also along the inside corners of the part (where two faces meet in a
+  valley). Along the part's outside edges its inner face is rounded, so the skin is a little
+  thicker there.
+- **Struts and a deep skin:** struts are placed below the skin. When the skin takes all the room
+  (for example 5 mm ribs in a part whose walls are 8 mm thick), no strut is left: the result is
+  the skin alone, and a warning suggests a smaller interior cell size or a thinner skin.
 - **Thin walls** (automatic): where the part is barely thicker than the skin on both sides, the
   skins of the two sides would leave a gap in the middle too narrow for the voxel grid (it comes
   out as a torn, ragged rim). Gaps up to 2 voxels on each side of the middle are closed (the
@@ -113,7 +120,8 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   and small holes up to 8 mm radius) as bands of lines along them. Click an edge to keep it (it
   turns orange), click again to release it; Select all / Clear are in the Keep group. A kept edge
   is drawn by the lattice: a rib (style B), a strut (style None) or a hole-free strip of shell
-  (style A) runs along it, Edge strut width wide (default 2 mm), and the cells end on it.
+  (style A) runs along it, Edge strut width wide (default 2 mm, the same along the whole edge),
+  and the cells end on it.
   Nothing deeper inside the part is filled. With styles C and Solid the edge is already part of
   the closed shell. Kept edges are saved in the settings file; they belong to one model, so
   loading another model clears them.

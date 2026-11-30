@@ -134,3 +134,19 @@ def choose_voxel_size(size_mm, settings: Settings, mode: Mode) -> tuple[float, b
     """(voxel size in mm, capped) - short form of choose_resolution."""
     resolution = choose_resolution(size_mm, settings, mode)
     return resolution.voxel_mm, resolution.capped
+
+
+SLAB_NODES = 1_000_000  # grid nodes per slab for full-grid arithmetic (slabs())
+
+
+def slabs(shape: tuple[int, ...], nodes: int = SLAB_NODES):
+    """Slices along the first axis that cover the grid in slabs of about `nodes` nodes.
+
+    Element-wise arithmetic over the whole grid (a smooth minimum, an offset) makes
+    several temporary grids at once; done slab by slab, the temporaries are a slab
+    each and the result is the same, value for value."""
+    per_plane = max(1, int(np.prod(shape[1:])))
+    step = max(1, nodes // per_plane)
+    for start in range(0, shape[0], step):
+        yield slice(start, min(shape[0], start + step))
+

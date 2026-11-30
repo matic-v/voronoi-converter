@@ -17,7 +17,19 @@ from __future__ import annotations
 
 import numpy as np
 
-from .strut_field import smooth_max, smooth_min
+from .strut_field import StrutEvaluator, make_evaluator, smooth_max, smooth_min
+
+
+def edge_distance(segments: np.ndarray, h: float, reach: float) -> StrutEvaluator:
+    """Distance to the kept edges (polylines of short pieces), for the grid and the
+    exact field alike: the plain distance to the nearest piece, with no blend between
+    pieces. A smooth minimum of two collinear pieces lowers the distance at their joint
+    only: on a straight edge in 2 or 5 mm pieces it put a bump of 0.09-0.125 mm on the
+    strip at every joint, and with 0.5 mm pieces it widened the whole strip by
+    0.17-0.2 mm. On a curved edge the plain distance ripples by no more than the
+    polyline's own facets (0.003 mm at a 20 mm radius in 0.7 mm pieces; 0.02 mm at 3 mm,
+    where the blend gained under 0.016 mm)."""
+    return make_evaluator(segments, np.zeros(len(segments)), 0.0, h, margin=reach)
 
 
 def member_field(d: np.ndarray, to_edge: np.ndarray, width: float, depth: float,

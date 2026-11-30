@@ -1,0 +1,260 @@
+"""Direct tests of field parts that the pipeline tests only cover indirectly: the blurred
+inner faces, closing thin walls, narrow gaps, kept-edge distances, the beam search on
+the grid, flipping bridging edges and the drop rule of self-supporting struts. Small
+grids only, so the file runs in seconds."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import trimesh
+from scipy import ndimage
+
+from voronoi_engine import gap_fill, test_models
+from voronoi_engine.body_field import BodyField
+from voronoi_engine.edge_members import edge_distance
+from voronoi_engine.grid import Grid
+from voronoi_engine.meshing import _flip_bridging_edges
+from voronoi_engine.strut_field import _nodes_near, make_evaluator, sample_segments, strut_field
+from voronoi_engine.supports import _drop
+from voronoi_engine.surface import SurfaceIndex
+from voronoi_engine.thin_core import FILL_VOXELS, extra_depth
+
+
+def body_of(mesh: trimesh.Trimesh, h: float, depth: float = 0.0) -> BodyField:
+    lo, hi = mesh.bounds
+    body = BodyField(np.asarray(mesh.vertices), np.asarray(mesh.faces), Grid.for_bounds(lo, hi, h))
+    if depth:
+        body.ensure_depth(depth)
+    return body
+
+
+def box(x: float, y: float, z: float) -> trimesh.Trimesh:
+    mesh = trimesh.creation.box(extents=(x, y, z))
+    mesh.apply_translation((0.0, 0.0, z / 2.0))
+    return mesh
+
+
+def nodes_where(body: BodyField, mask: np.ndarray):
+    index = np.nonzero(mask)
+    return index, body.grid.points(index)
+
+
+# --- BodyField.inner ------------------------------------------------------------------
+
+def test_inner_rounds_the_fold_at_a_convex_edge_and_is_exact_on_a_face() -> None:
+    body = body_of(box(30, 30, 30), 0.5, depth=5.0)
+    p = body.grid.points(tuple(np.indices(body.grid.shape).reshape(3, -1)))
+    exact = body.sdf.reshape(-1)
+    inner = body.inner.reshape(-1)
+    x, y, z = p.T
+    middle = np.abs(y) < 5
+    # 2.5 mm below both faces of the edge x = 15, z = 30 (on its bisector): the fold.
+    fold = middle & (np.abs(x - 12.5) < 0.3) & (np.abs(z - 27.5) < 0.3)
+    # 2.5 mm below the top face, far from every edge: flat.
+    flat = middle & (np.abs(x) < 5) & (np.abs(z - 27.5) < 0.3)
+    assert fold.sum() > 10 and flat.sum() > 10
+    assert (inner[fold] - exact[fold]).min() > 0.1  # rounded: counts as less deep
+    assert np.abs(inner[flat] - exact[flat]).max() < 1e-3
+
+
+def test_inner_is_never_deeper_than_the_exact_distance_at_an_inside_corner() -> None:
+    """At the bracket's inside corner (x = -42, z = 8) the distance is the distance to the
+    corner line, a concave cone whose blur lies below it: the inner face moved outward."""
+    mesh = test_models.bracket()
+    body = body_of(mesh, 0.5, depth=4.0)
+    p = body.grid.points(tuple(np.indices(body.grid.shape).reshape(3, -1)))
+    r = np.hypot(p[:, 0] + 42.0, p[:, 2] - 8.0)
+    corner = (p[:, 0] < -42.0) & (p[:, 2] < 8.0) & (r > 1.0) & (r < 3.5) & (np.abs(p[:, 1]) < 15)
+    assert corner.sum() > 100
+    exact = SurfaceIndex(mesh.vertices, mesh.faces, spacing=0.2).signed_distance(p[corner])
+    inner = body.inner.reshape(-1)[corner]
+    assert inner.min() < -3.0
+    assert (inner - exact).min() > -1e-4  # never deeper (it was up to 0.19 mm deeper)
+    # Close to the corner line it is the exact distance; further out (r over 3 mm) it
+    # nears the fold between the corner and the upright's far face, which is rounded.
+    close = r[corner] < 2.5
+    assert np.abs(inner - exact)[close].max() < 1e-4
+
+
+# --- thin_core.extra_depth --------------------------------------------------------------
+
+DEPTH, H = 2.0, 0.5
+
+
+def extra_for(mesh: trimesh.Trimesh):
+    body = body_of(mesh, H, depth=DEPTH + 2 * H + FILL_VOXELS * H)
+    return body, extra_depth(body, DEPTH, 2 * H)
+
+
+def test_extra_depth_closes_a_thin_plate() -> None:
+    # 5 mm plate, 2 mm skins: a 1 mm gap in the middle (2 voxels), to be closed.
+    body, extra = extra_for(box(40, 40, 5))
+    assert extra is not None
+    _, p = nodes_where(body, np.ones(body.grid.shape, dtype=bool))
+    centre = (np.abs(p[:, 0]) < 10) & (np.abs(p[:, 1]) < 10) & (np.abs(p[:, 2] - 2.5) < 0.6)
+    depth = DEPTH + extra.reshape(-1)[centre]
+    below = -body.sdf.reshape(-1)[centre]
+    assert centre.sum() > 50
+    assert (depth >= below).all()  # every node of the middle is in a skin
+
+
+def test_extra_depth_leaves_a_thick_plate_and_its_convex_edges_alone() -> None:
+    # 12 mm plate: 4 mm between the skins; its edges are convex, the depth there is
+    # the distance to the other face but the plate is thick.
+    _, extra = extra_for(box(30, 30, 12))
+    assert extra is None or extra.max() == 0.0
+
+
+# --- gap_fill.narrow_gaps ----------------------------------------------------------------
+
+def gap_grid(shift: float):
+    x = (np.arange(24) - 12 + shift) * H
+    return np.meshgrid(x, x, x, indexing="ij")
+
+
+@pytest.mark.parametrize("shift", [0.0, 0.25])
+def test_a_narrow_slot_is_found(shift: float) -> None:
+    x, _, _ = gap_grid(shift)
+    slot = (0.6 * H - np.abs(x)).astype(np.float32)  # a 1.2-voxel slot, empty inside
+    g = gap_fill.narrow_gaps(slot, np.ones(slot.shape, dtype=bool), H)
+    assert g is not None and (g[slot >= 0] > 0).all()
+    if shift == 0.0:  # one node in the middle of the slot: closed
+        filled = gap_fill.apply(slot.copy(), g, H)
+        assert (filled[12, :, :][2:-2, 2:-2] < 0).all()
+
+
+def test_a_flat_surface_has_no_gap() -> None:
+    x, _, _ = gap_grid(0.37)
+    flat = x.astype(np.float32)
+    assert gap_fill.narrow_gaps(flat, np.ones(flat.shape, dtype=bool), H) is None
+
+
+def test_an_inside_corner_is_not_filled() -> None:
+    """Material on two sides of a right-angled corner. The node next to the corner's tip
+    sees material across a face diagonal, so g is a little above zero there, but stays
+    below the filler's threshold: no node becomes material and the field next to the
+    surface moves by less than a quarter voxel (a fillet of a few hundredths of a mm)."""
+    x, y, _ = gap_grid(0.37)
+    corner = np.minimum(x, y).astype(np.float32)
+    g = gap_fill.narrow_gaps(corner, np.ones(corner.shape, dtype=bool), H)
+    assert g is None or g.max() < gap_fill.THRESHOLD
+    filled = gap_fill.apply(corner.copy(), g, H)
+    assert not ((filled < 0) & (corner >= 0)).any()
+    assert np.abs(filled - corner)[np.abs(corner) < H].max() < 0.25 * H
+
+
+def test_gap_filler_leaves_nodes_without_gap_unchanged() -> None:
+    """Where g is 0 the field is not touched (the filler used to lower empty-side values
+    below two voxels everywhere once any gap existed)."""
+    rng = np.random.default_rng(1)
+    field = rng.uniform(-H, 2 * H, size=(12, 10, 8)).astype(np.float32)
+    gaps = np.zeros(field.shape, dtype=np.float32)
+    gaps[3:5, 3:5, 3:5] = 0.8
+    filled = gap_fill.apply(field.copy(), gaps, H)
+    assert np.array_equal(filled[gaps == 0], field[gaps == 0])
+    assert (filled[gaps > 0] <= field[gaps > 0]).all()
+    # The same at points (the exact field), and it fades in without a step from g = 0.
+    points = gap_fill.apply(field[:, 0, 0].copy(), np.full(12, 1e-4, dtype=np.float32), H)
+    assert np.abs(points - field[:, 0, 0]).max() < 0.01 * H
+
+
+# --- kept edges: distance to a polyline ------------------------------------------------------
+
+@pytest.mark.parametrize("piece", [0.5, 2.0, 5.0])
+def test_kept_edge_distance_does_not_ripple_along_a_straight_edge(piece: float) -> None:
+    """A straight 20 mm edge in pieces: the distance must be the distance to the line,
+    without a bump at the joints (a blend between pieces gave 0.09-0.125 mm ripples with
+    2 and 5 mm pieces and a strip 0.17-0.2 mm too wide with 0.5 mm pieces)."""
+    x = np.arange(0.0, 20.0 + 1e-9, piece)
+    line = np.column_stack([x, np.zeros_like(x), np.zeros_like(x)])
+    segments = np.stack([line[:-1], line[1:]], axis=1)
+    distance = edge_distance(segments, 0.5, reach=3.0)
+    t = np.linspace(4.0, 16.0, 1201)
+    for offset in (0.75, 1.0, 1.5):
+        probe = np.column_stack([t, np.full_like(t, offset * 0.6), np.full_like(t, offset * 0.8)])
+        assert np.abs(distance(probe) - offset).max() < 1e-9
+    # The grid built from it (as generate does) has the same values at its nodes.
+    grid = Grid((0.13, -3.07, -3.21), 0.5, (42, 13, 13))
+    field = strut_field(grid, np.full(grid.shape, -1.0, np.float32), segments,
+                        np.zeros(len(segments)), 0.0, evaluator=distance, margin=3.0)
+    p = grid.points(tuple(np.indices(grid.shape).reshape(3, -1)))
+    along = (p[:, 0] > 1.0) & (p[:, 0] < 19.0)
+    exact = np.minimum(np.hypot(p[:, 1], p[:, 2]), 3.0)
+    assert np.abs(field.reshape(-1)[along] - exact[along]).max() < 1e-5
+
+
+# --- strut_field ------------------------------------------------------------------------------
+
+def test_nodes_near_beams_match_a_full_distance_transform() -> None:
+    """The coarse search plus exact check finds the same nodes as the distance transform
+    over the whole grid that it replaced (to save memory)."""
+    rng = np.random.default_rng(2)
+    for trial, h in enumerate((0.3, 0.5, 0.37)):
+        grid = Grid((0.0, 0.0, 0.0), h, (37 + trial, 41, 29 + 2 * trial))
+        segments = rng.uniform(-1, 15, size=(12, 2, 3))
+        sdf = rng.uniform(-1, 1, size=grid.shape).astype(np.float32)
+        limit = float(rng.uniform(1, 3))
+        fine, _ = sample_segments(segments, 0.9 * h)
+        index = np.rint(grid.to_index(fine)).astype(np.int64)
+        index = index[((index >= 0) & (index < np.asarray(grid.shape))).all(axis=1)]
+        occupied = np.zeros(grid.shape, dtype=bool)
+        occupied[tuple(index.T)] = True
+        near = ndimage.distance_transform_edt(~occupied) * h <= limit
+        expected = np.flatnonzero(near & (sdf < h))
+        assert np.array_equal(_nodes_near(grid, sdf, segments, limit), expected)
+
+
+def test_no_beams_give_a_far_field_and_no_evaluator() -> None:
+    grid = Grid((0.0, 0.0, 0.0), 0.5, (6, 5, 4))
+    empty = np.zeros((0, 2, 3))
+    assert make_evaluator(empty, np.zeros((0, 2)), 0.5, 0.5) is None
+    field = strut_field(grid, np.zeros(grid.shape, np.float32), empty, np.zeros((0, 2)), 0.5)
+    assert (field == np.float32(0.5)).all()
+
+
+# --- meshing._flip_bridging_edges -----------------------------------------------------------
+
+def test_an_edge_bridging_an_inside_corner_is_flipped() -> None:
+    """Two triangles across the bracket's inside corner (x = -42, z = 8, along Y): their
+    shared edge runs from the wall to the floor through the air; the other diagonal
+    lies on the corner line, so the edge is flipped onto it."""
+    mesh = test_models.bracket()
+    surface = SurfaceIndex(mesh.vertices, mesh.faces, spacing=0.5)
+    a, b = [-42.0, 0.5, 9.0], [-41.0, 0.5, 8.0]  # on the wall and on the floor
+    c, d = [-42.0, 0.0, 8.0], [-42.0, 1.0, 8.0]  # on the corner line
+    vertices = np.array([a, b, c, d])
+    faces = np.array([[0, 1, 2], [1, 0, 3]])
+    near = np.ones(4, dtype=bool)
+    assert surface.signed_distance(0.5 * (vertices[[0]] + vertices[[1]]))[0] > 0.3
+    flipped = _flip_bridging_edges(vertices, faces, near, surface, tolerance=0.05)
+    edges = {tuple(sorted(e)) for f in flipped for e in ((f[0], f[1]), (f[1], f[2]), (f[2], f[0]))}
+    assert (2, 3) in edges and (0, 1) not in edges
+    # Same winding: both triangles still face the same way as before.
+    from voronoi_engine.smoothing import face_normals
+    before = face_normals(vertices, faces).sum(axis=0)
+    assert (face_normals(vertices, flipped) @ before > 0).all()
+    # With the other diagonal outside too (lifted off the corner) nothing is flipped.
+    lifted = vertices.copy()
+    lifted[2:, 0] += 0.6
+    lifted[2:, 2] += 0.6
+    assert np.array_equal(_flip_bridging_edges(lifted, faces, near, surface, tolerance=0.05), faces)
+
+
+# --- supports: a drop must leave the ceiling skin it starts in ------------------------------------
+
+def test_a_drop_from_a_ceiling_skin_ends_on_the_floor_skin() -> None:
+    """A strut node inside the skin of a ceiling (z 47-50 of a 50 mm cube) is not held
+    by it; its vertical strut must leave that skin before skin material below can carry
+    it, so it ends on the floor skin (z under 3), not 0.5 mm below the node."""
+    body = body_of(test_models.cube(), 1.0)
+
+    def skin_value(points: np.ndarray) -> np.ndarray:
+        z = points[:, 2]
+        return np.minimum(np.maximum(47.0 - z, z - 50.0), z - 3.0)
+
+    end = _drop(np.array([0.0, 0.0, 48.5]), body, 3.0, 0.5, 0.0, skin_value)
+    assert end is not None and end[2] < 3.0
+    # From a node between the skins the drop ends at the first floor material.
+    end = _drop(np.array([0.0, 0.0, 30.0]), body, 3.0, 0.5, 0.0, skin_value)
+    assert end is not None and 2.0 < end[2] < 3.0

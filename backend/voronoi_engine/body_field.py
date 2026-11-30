@@ -3,8 +3,7 @@
 Accuracy is spent where it matters:
 
 * within ~3 voxels of the surface: exact distance and sign;
-* inside the body down to a requested depth (see ``ensure_depth``): distance to the
-  nearest surface sample, accurate to a small fraction of a voxel;
+* inside the body down to a requested depth (see ``ensure_depth``): exact distance;
 * everywhere else: a Euclidean distance transform, good to about one voxel.
 """
 
@@ -80,7 +79,11 @@ class BodyField:
         todo = (~self._refined) & (self.sdf < 0) & (self.sdf >= -(depth + 1.5 * h))
         index = np.nonzero(todo)
         if len(index[0]):
-            distance = self.surface.unsigned_distance_to_samples(self.grid.points(index))
+            # Exact distance (closest point on the triangles of the nearest samples). The
+            # distance to the nearest sample alone is too large by up to 0.09 mm next to an
+            # inside edge, whose own line carries no samples: the skin's inner face moved
+            # outward by that much there. The exact one costs about 15 % more.
+            distance = np.abs(self.surface.signed_distance(self.grid.points(index)))
             self.sdf[index] = -distance.astype(np.float32)
             self._refined |= todo
         self.depth = depth
@@ -92,11 +95,26 @@ class BodyField:
         sharply wherever the nearest face changes (along every convex edge, in the middle
         of a thin wall); faces built on it end in creases the voxel grid cannot draw,
         and whatever meets them (openings, edge strips) comes out ragged. The blur rounds
-        those folds. The part's own surface keeps the exact distance."""
+        those folds. The part's own surface keeps the exact distance.
+
+        The blur may only make a point count as less deep, never deeper: the larger of the
+        blurred and the exact distance (both negative inside). At a fold (convex edge,
+        middle of a thin wall) the exact distance is the larger of two planes' distances,
+        a convex crease, so its blur lies above it and is used. At an inside (reflex)
+        edge it is the distance to the edge itself, a concave cone, whose blur lies below
+        it by about sigma^2 / (2 * depth): there the blur moved the skin's inner face
+        outward (a 2 mm shell came out 1.81 mm thick at the bracket's inside corner),
+        and the exact distance, which has no fold there, is kept."""
         if getattr(self, "_inner", None) is None or self._inner_depth != self.depth:
-            self._inner = ndimage.gaussian_filter(self.sdf, INNER_BLUR_VOXELS, mode="nearest")
+            inner = ndimage.gaussian_filter(self.sdf, INNER_BLUR_VOXELS, mode="nearest")
+            self._inner = np.maximum(inner, self.sdf, out=inner)
             self._inner_depth = self.depth
         return self._inner
+
+    def release_inner(self) -> None:
+        """Free the blurred grid (4 bytes per node) once nothing samples it any more; it
+        is built again when needed. A cached field would otherwise hold it between runs."""
+        self._inner = None
 
     def sample_inner(self, points: np.ndarray) -> np.ndarray:
         """Trilinear interpolation of `inner` at world points."""

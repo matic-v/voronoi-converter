@@ -242,3 +242,22 @@ def test_100mm_part_meets_the_time_targets(meshes) -> None:
     result = generate(mesh, settings, "final")
     assert time.perf_counter() - started < 60.0
     assert result.valid and result.voxel_mm == pytest.approx(0.5)
+
+
+def test_no_struts_left_after_fitting_them_to_the_skin_gives_a_warning(meshes) -> None:
+    """Bracket, 5 mm ribs, preview: every strut lies in or beyond the skin, so fitting
+    them to it leaves none (this used to crash with "zero-size array")."""
+    result = generate(meshes["bracket_100"], Settings(surface_style="rib_lattice", rib_width=5),
+                      "preview")
+    assert result.valid
+    assert any(w.startswith("No struts are left inside the part") for w in result.warnings)
+
+
+@pytest.mark.parametrize("surface", ["perforated", "rib_lattice"])
+def test_axis_graded_skin_on_a_solid_core(meshes, surface: str) -> None:
+    """A thickness graded along Z is a (1, 1, n) array; the rounded pocket floors of a
+    solid core indexed it like a full grid (IndexError)."""
+    result = generate(meshes["cube_50"], Settings(surface_style=surface, interior_style="solid",
+                                                  grading_mode="z", grading_strength=80,
+                                                  grading_target="thickness"), "preview")
+    assert result.valid

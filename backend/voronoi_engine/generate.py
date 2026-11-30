@@ -14,7 +14,7 @@ from scipy import ndimage
 
 from .body_field import BodyField
 from .grading import Grading, scale_range
-from .grid import PREVIEW_MIN_VOXELS_ACROSS, Grid, Mode, Resolution, choose_resolution
+from .grid import PREVIEW_MIN_VOXELS_ACROSS, Grid, Mode, Resolution, choose_resolution, slabs
 from .lattice import interior_edges
 from .mesh_io import LoadedMesh
 from .orientation import oriented
@@ -24,7 +24,7 @@ from .parallel import kd_workers
 from .progress import Job
 from .cleanup import STRENGTHS, clean_up, unfold_fins
 from .repair import repair, validate, weld_as_exported
-from .edge_members import (blend_used, edge_rounding_range, member_depth, member_field, member_in_skin,
+from .edge_members import (blend_used, edge_distance, edge_rounding_range, member_depth, member_field, member_in_skin,
                            member_lateral, member_reach, rounding_near_edges)
 from .exact_field import ExactField
 from .settings import SMOOTHING_LEVELS, Settings
@@ -84,7 +84,11 @@ class GenerationResult:
         }
 
 
-KEEP_BLEND_VOXELS = 1.0  # blend between the pieces of a kept edge's polyline
+# Struts were placed but none is left once they are fitted to the skin (all of them lay
+# in or beyond it) or made self-supporting: the result is the skin alone.
+_NO_STRUTS_LEFT = ("No struts are left inside the part: the skin is as deep as the space "
+                   "the struts had, so the result is the skin only. Use a smaller interior "
+                   "cell size or a thinner skin.")
 
 
 def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
@@ -145,10 +149,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
         segments = model_edges.segments_of(settings.keep_edges)
         keep_reach = member_reach(settings, h, edge_rounding_range(settings, min_h)[1])
         zero = np.zeros(len(segments))
-        # The edges are polylines of short pieces; the distance to the nearest piece
-        # creases at every joint (a ribbed strip along curved edges). A small blend
-        # joins the pieces smoothly; it applies in both grid and exact field.
-        keep_edges = make_evaluator(segments, zero, KEEP_BLEND_VOXELS * h, h, margin=keep_reach)
+        keep_edges = edge_distance(segments, h, keep_reach)  # no blend between pieces
         to_edges = strut_field(grid, d, segments, zero, 0.0, evaluator=keep_edges, margin=keep_reach)
 
     if surface != "none":
@@ -174,7 +175,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
             inner = body.inner  # faces inside the part: blurred distance (BodyField.inner)
             solid = np.minimum(skin, inner + skin_depth)
             if rounding > 0 and band is not None:  # round the bottoms of the pockets
-                core = inner[band] + (skin_depth[band] if np.ndim(skin_depth) == 3 else skin_depth)
+                core = inner[band] + _part(skin_depth, band, grid.shape)
                 solid[band] = smooth_min(skin[band], core, rounding)
     elif interior == "struts":
         job.report(0.42, "Placing struts")
@@ -196,7 +197,9 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                 return nominal * grading.thickness_scale(points)
 
             edges, attached = attach_edges_to_skin(edges, body, pattern, depth_at)
-            if attached == 0:
+            if len(edges) == 0:  # every strut lay in or beyond the skin
+                warnings.append(_NO_STRUTS_LEFT)
+            elif attached == 0:
                 warnings.append("No strut reaches the skin: the interior lattice is not "
                                 "connected to it. Use a smaller interior cell size.")
         if settings.self_supporting and len(edges):
@@ -219,25 +222,36 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                     f"{support.unsupported} strut node(s) could not be held from below (nothing "
                     "under them inside the part) and will need support when printing. A skin, a "
                     "solid base or another bed face avoids this.")
+            if len(edges) == 0:
+                if skin is None:
+                    raise GenerationError(
+                        "No struts are left inside the part once they are made self-supporting. "
+                        "Use a smaller interior cell size or add a skin.")
+                warnings.append(_NO_STRUTS_LEFT)
         # Radius at both ends of every strut (it tapers linearly when thickness is graded).
         end_radius = radius * grading.thickness_scale(edges.reshape(-1, 3)).reshape(-1, 2)
-        if len(edges):
-            evaluator = make_evaluator(edges, end_radius, blend, h)
+        evaluator = make_evaluator(edges, end_radius, blend, h)  # None without struts
         solid = strut_field(grid, d, edges, end_radius, blend, job.sub(0.45, 0.72),
                             evaluator=evaluator)
-        if surface in ("perforated", "rib_lattice"):
-            # An open skin would let strut ends poke out through its holes: stop the
-            # struts half-way into the skin, where they still merge with its material.
-            # The cut is rounded like a strut joint: a sharp cut shows in the openings.
-            solid = smooth_max(solid, body.inner + np.float32(0.5) * skin_depth, blend)
-        elif surface == "embossed":
-            # End the struts half-way between the recess floor and the shell's inner face:
-            # inside the floor material, so their blend never shows on the floor.
-            emboss = np.float32(settings.emboss_depth)
-            solid = smooth_max(solid, body.inner + emboss + np.float32(0.5) * (skin_depth - emboss),
-                               blend)
-        if skin is not None:  # struts merge into the skin with the same fillet as strut joints
-            solid = smooth_min(skin, solid, blend)
+        # Whole-grid arithmetic slab by slab (grid.slabs): same values, a slab of
+        # temporaries instead of half a dozen full grids.
+        inner = body.inner if surface in ("perforated", "rib_lattice", "embossed") else None
+        emboss = np.float32(settings.emboss_depth)
+        for s in slabs(grid.shape):
+            depth_s = _part(skin_depth, s, grid.shape)
+            if surface in ("perforated", "rib_lattice"):
+                # An open skin would let strut ends poke out through its holes: stop the
+                # struts half-way into the skin, where they still merge with its material.
+                # The cut is rounded like a strut joint: a sharp cut shows in the openings.
+                solid[s] = smooth_max(solid[s], inner[s] + np.float32(0.5) * depth_s, blend)
+            elif surface == "embossed":
+                # End the struts half-way between the recess floor and the shell's inner
+                # face: inside the floor material, so their blend never shows on the floor.
+                solid[s] = smooth_max(solid[s], inner[s] + emboss + np.float32(0.5) * (depth_s - emboss),
+                                      blend)
+            if skin is not None:  # struts merge into the skin with the same fillet as strut joints
+                solid[s] = smooth_min(skin[s], solid[s], blend)
+        del inner
     elif skin is not None:
         solid = skin
     else:
@@ -266,7 +280,8 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
     # Final: close gaps in the material narrower than the grid can draw (gap_fill), in
     # the skin layer only: inside, between struts, a filler would add overhangs.
     gaps = None
-    if mode == "final" and surface != "none":
+    # A solid skin on a solid interior is the whole body: there is nothing to close.
+    if mode == "final" and surface != "none" and not (surface == "solid" and interior == "solid"):
         skin_layer = nominal * thickest + FILL_VOXELS * h + rounding + 2 * h
         gaps = gap_fill.narrow_gaps(solid, (d < 0) & (d > -skin_layer), h)
     solid = gap_fill.apply(solid, gaps, h)
@@ -299,6 +314,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
         vertices, faces = smooth(vertices, faces, exact, levels, h, job.sub(0.85, 0.95))
         # Whatever the projection did, nothing may end outside the original envelope.
         vertices, faces = fit_to_envelope(vertices, faces, body, passes=0)
+    body.release_inner()  # nothing samples it from here on
     if mode == "final" and settings.cleanup != "off":
         vertices, faces = _clean_up(vertices, faces, body, settings.cleanup,
                                     job.sub(0.95, 0.98), warnings)
@@ -379,8 +395,8 @@ def _clean_up(vertices, faces, body, strength: str, job: Job, warnings: list[str
     # A rare collapse leaves a defect (an edge in three triangles); simplifying a little
     # less moves the collapses and almost always avoids it. Still deterministic.
     for attempt, scale in enumerate((1.0, 0.5, 0.25)):
-        cleaned_v, cleaned_f, _ = clean_up(vertices, faces, strength,
-                                           job.sub(attempt / 3, (attempt + 1) / 3), scale)
+        cleaned_v, cleaned_f = clean_up(vertices, faces, strength,
+                                        job.sub(attempt / 3, (attempt + 1) / 3), scale)[:2]
         result = acceptable(cleaned_v, cleaned_f)
         if result is not None:
             return result
@@ -436,6 +452,12 @@ def _resolution_warnings(resolution: Resolution, mode: Mode) -> list[str]:
     return [f"Detail was limited by {reason}: {h:g} mm voxels instead of {resolution.wanted_mm:.2g} mm, "
             f"about {resolution.voxels_across_feature:.1f} voxels across the thinnest feature "
             f"({feature:.2f} mm). Thin features may be rough or break.{advice}"]
+
+
+def _part(value, index, shape: tuple[int, int, int]):
+    """`value` (a number, or an array that broadcasts against the grid, such as a
+    thickness graded along one axis) at grid nodes or a slab `index`."""
+    return np.broadcast_to(value, shape)[index] if np.ndim(value) else value
 
 
 def with_kept_edges(wall: np.ndarray, d: np.ndarray, to_edge: np.ndarray, settings: Settings,

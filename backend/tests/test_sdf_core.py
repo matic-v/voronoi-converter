@@ -139,13 +139,40 @@ def test_hollow_shell(meshes, name: str) -> None:
     if name != "bracket_100":  # the bracket's 2 mm flange has no room for a cavity
         assert inner.any()
     if inner.any():
-        # Never thinner than set; exact on the faces. Along the edges the cavity is rounded
-        # (blurred inner face), so the wall is thicker there.
-        assert depth[inner].min() > 2.0 - 0.5 * result.voxel_mm
-        # (Median: clean-up leaves few points on the flat faces, many along the edges. The
-        # bracket is mostly edges and thin walls, where gaps are closed: minimum only.)
+        # Never thinner than set, at any point of the cavity (was: 2 mm - half a voxel,
+        # which let the inside corners of the bracket come out 1.81 mm thick; now within
+        # 0.02 mm: the meshed facets of a rounded inner face cut in by a few hundredths).
+        assert depth[inner].min() > 2.0 - 0.02
+        # Exact on the faces: area-weighted median over the cavity's triangles (clean-up
+        # leaves few points on the flat faces and many along the edges, where the cavity
+        # is rounded and the wall thicker). The bracket is mostly edges and thin walls,
+        # where gaps are closed: minimum only.
         if name == "cube_50":
-            assert np.median(np.abs(depth[inner] - 2.0)) < 0.25 * result.voxel_mm
+            tri = result.vertices[result.faces]
+            centre_depth = -surface.signed_distance(tri.mean(axis=1))
+            area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+            cavity = centre_depth > 1.0
+            error, weight = np.abs(centre_depth[cavity] - 2.0), area[cavity]
+            order = np.argsort(error)
+            median = error[order][np.searchsorted(np.cumsum(weight[order]), 0.5 * weight.sum())]
+            assert median < 0.02
+
+
+@pytest.mark.parametrize("quality,shell", [("normal", 2.0), ("draft", 1.2)])
+def test_hollow_shell_is_not_thinner_at_inside_corners(meshes, quality: str, shell: float) -> None:
+    """At the bracket's inside corner (the upright meets the base at x = -42, z = 8) the
+    wall is the distance to the corner line itself. A blurred inner face made it thinner
+    there (2.0 mm: 1.81 at a 0.5 mm voxel; 1.2 mm Draft: 1.01), and so did the distance
+    to the nearest surface sample, which has none on that line (1.91 before the blur)."""
+    mesh = meshes["bracket_100"]
+    result = generate(mesh, Settings(surface_style="solid", interior_style="hollow",
+                                     shell_thickness=shell, quality=quality), "final")
+    assert result.valid
+    v = result.vertices
+    depth = -SurfaceIndex(mesh.vertices, mesh.faces, spacing=0.2).signed_distance(v)
+    corner = (depth > 0.5) & (np.hypot(v[:, 0] + 42.0, v[:, 2] - 8.0) < 5.0) & (np.abs(v[:, 1]) < 15)
+    assert corner.sum() > 20
+    assert depth[corner].min() > shell - 0.02
 
 
 def test_shell_volume_of_cube(meshes) -> None:
@@ -201,3 +228,16 @@ def test_voxel_size_choice() -> None:
     assert capped and h_big > 0.2
     h_preview, _ = choose_voxel_size((100, 40, 60), settings, "preview")
     assert h_preview >= 1.0
+
+
+def test_solid_skin_on_solid_interior_skips_gap_fill(meshes, monkeypatch) -> None:
+    """The whole body has no gaps to close; the gap search would only cost time."""
+    from voronoi_engine import gap_fill
+
+    def fail(*args, **kwargs):
+        raise AssertionError("gap fill ran")
+
+    monkeypatch.setattr(gap_fill, "narrow_gaps", fail)
+    result = generate(meshes["cube_50"], Settings(surface_style="solid", interior_style="solid",
+                                                  quality="draft"), "final")
+    assert result.valid

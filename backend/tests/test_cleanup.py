@@ -49,7 +49,7 @@ def test_unfolding_only_straightens(raw) -> None:
 @pytest.mark.parametrize("strength", ["light", "medium", "strong"])
 def test_strengths_simplify_within_tolerance(raw, strength: str) -> None:
     v0, f0 = raw
-    v, f, report = clean_up(v0, f0, strength)
+    v, f, report = clean_up(v0, f0, strength, report=True)
     assert not validate(v, f)
     assert report.triangles_after == len(f) < 0.7 * len(f0)
     assert report.fins_after < 0.25 * report.fins_before
@@ -59,6 +59,12 @@ def test_strengths_simplify_within_tolerance(raw, strength: str) -> None:
     back = np.abs(SurfaceIndex(v, f, 0.5).signed_distance(v0))
     assert np.percentile(np.r_[there, back], 99) <= STRENGTHS[strength].tolerance_mm
     assert max(there.max(), back.max()) < 0.5
+
+
+def test_report_only_on_request(raw) -> None:
+    """Counting fins measures every fold twice; the pipeline does not use the counts."""
+    v, f, report = clean_up(*raw, "light")
+    assert report is None
 
 
 def test_stronger_means_fewer_triangles(raw) -> None:

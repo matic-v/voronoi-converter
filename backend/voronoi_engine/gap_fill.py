@@ -20,6 +20,8 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage
 
+from .grid import slabs
+
 BLUR_VOXELS = 1.0  # Gaussian sigma that turns the filled nodes into a smooth field
 THRESHOLD = 0.3  # the filler covers the nodes where the blurred gap field exceeds this
 
@@ -29,9 +31,7 @@ DIRECTIONS = [(1, 0, 0), (0, 1, 0), (0, 0, 1),
               (1, 1, 0), (1, -1, 0), (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1)]
 
 
-def _shifted(padded: np.ndarray, offset, pad: int, shape) -> np.ndarray:
-    """The padded grid shifted by `offset` nodes, cut back to `shape`."""
-    return padded[tuple(slice(pad + o, pad + o + n) for o, n in zip(offset, shape))]
+FADE = 0.05  # the filler fades in over g from 0 to this (no step where g starts)
 
 
 def narrow_gaps(field: np.ndarray, inside: np.ndarray, h: float) -> np.ndarray | None:
@@ -45,39 +45,73 @@ def narrow_gaps(field: np.ndarray, inside: np.ndarray, h: float) -> np.ndarray |
     the field continuously, so the filler has no staircase where a gap runs at a slant
     through the grid (a yes/no gap mask had one, and its blur made the filler ripple).
     Looking two nodes away also caught gaps up to 3 mm, whose filler formed whole
-    surfaces and made them lumpy."""
-    material = field < 0
-    pad = 1
-    padded = np.pad(field, pad, constant_values=np.inf)
-    close = np.full(field.shape, np.inf, dtype=field.dtype)
-    for direction in DIRECTIONS:
-        for k in (1,):
-            step = tuple(k * c for c in direction)
-            back = tuple(-k * c for c in direction)
-            close = np.minimum(close, np.maximum(_shifted(padded, step, pad, field.shape),
-                                                 _shifted(padded, back, pad, field.shape)))
-    del padded
-    # Only nodes that share a face with material: a gap seen only across a diagonal can
-    # make a filler speck that touches nothing (a loose fragment).
-    candidate = ~material & inside & ndimage.binary_dilation(material) & (close < 0)
-    if not candidate.any():
-        return None
+    surfaces and made them lumpy.
+
+    Worked out slab by slab (grid.slabs, one node of overlap): the shifted copies and
+    masks are a slab each instead of several full grids."""
     voxel = np.float32(h)
     gapness = np.zeros(field.shape, dtype=np.float32)
-    gapness[candidate] = np.clip((np.minimum(field[candidate], voxel) - close[candidate]) / voxel,
-                                 0.0, 1.0)
-    return ndimage.gaussian_filter(gapness, BLUR_VOXELS, mode="constant")
+    found = False
+    n = field.shape[0]
+    for s in slabs(field.shape):
+        lo, hi = max(s.start - 1, 0), min(s.stop + 1, n)
+        # The slab with one node around it; beyond the grid counts as empty.
+        block = np.pad(field[lo:hi], ((1 - (s.start - lo), 1 - (hi - s.stop)), (1, 1), (1, 1)),
+                       constant_values=np.inf)
+        shape = (s.stop - s.start,) + field.shape[1:]
+        close = np.full(shape, np.inf, dtype=field.dtype)
+        for direction in DIRECTIONS:
+            back = tuple(-c for c in direction)
+            np.minimum(close, np.maximum(_shifted(block, direction, shape),
+                                         _shifted(block, back, shape)), out=close)
+        material = block < 0
+        # Only nodes that share a face with material: a gap seen only across a diagonal
+        # can make a filler speck that touches nothing (a loose fragment).
+        touching = _shifted(material, (0, 0, 0), shape).copy()
+        for axis in range(3):
+            for sign in (-1, 1):
+                offset = [0, 0, 0]
+                offset[axis] = sign
+                touching |= _shifted(material, offset, shape)
+        own = field[s]
+        candidate = (own >= 0) & inside[s] & touching & (close < 0)
+        if candidate.any():
+            found = True
+            gapness[s][candidate] = np.clip(
+                (np.minimum(own[candidate], voxel) - close[candidate]) / voxel, 0.0, 1.0)
+    if not found:
+        return None
+    return ndimage.gaussian_filter(gapness, BLUR_VOXELS, mode="constant", output=gapness)
+
+
+def _shifted(padded: np.ndarray, offset, shape) -> np.ndarray:
+    """The block (padded by one node on every side) shifted by `offset` nodes, cut to `shape`."""
+    return padded[tuple(slice(1 + o, 1 + o + n) for o, n in zip(offset, shape))]
 
 
 def apply(field: np.ndarray, gaps: np.ndarray | None, h: float) -> np.ndarray:
-    """The field with the narrow gaps filled (on the grid, or at points with `gaps`
-    already sampled there)."""
+    """The field with the narrow gaps filled, changed in place (on the grid, or at points
+    with `gaps` already sampled there).
+
+    Only where g > 0: where g is 0 the filler would be one voxel above zero and still
+    lower the field's empty-side values below two voxels (+0.5 voxel became 0.44), which
+    shifted surfaces near any gap's zero level slightly. The filler fades in over g from
+    0 to FADE, so it starts without a step."""
     if gaps is None:
         return field
     from .strut_field import smooth_min
 
-    filler = (np.float32(h / THRESHOLD) * (np.float32(THRESHOLD) - gaps)).astype(field.dtype)
-    return smooth_min(field, filler, h)
+    for s in (slabs(field.shape) if field.ndim == 3 else (slice(None),)):
+        g_all = gaps[s]
+        where = g_all > 0
+        if not where.any():
+            continue
+        value, g = field[s][where], g_all[where]
+        filler = (np.float32(h / THRESHOLD) * (np.float32(THRESHOLD) - g)).astype(field.dtype)
+        filled = smooth_min(value, filler, h)
+        fade = np.minimum(g / np.float32(FADE), 1.0).astype(field.dtype)
+        field[s][where] = value + fade * (filled - value)
+    return field
 
 
 def sample(gaps: np.ndarray | None, grid, points: np.ndarray):

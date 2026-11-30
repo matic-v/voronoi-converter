@@ -14,7 +14,10 @@ from .grid import Grid
 from .progress import Job
 from .parallel import kd_workers, run_chunks
 
-CHUNK = 250_000
+# Points per evaluation chunk. The evaluator holds about 16 (up to 128) candidates per
+# point in float64 and int64 arrays, a few hundred bytes per point; with one chunk per
+# core, 250,000 points per chunk made this the largest memory peak of a run.
+CHUNK = 20_000
 FIRST_K = 16
 MAX_K = 128
 
@@ -133,7 +136,11 @@ def strut_margin(blend: float, h: float) -> float:
 
 
 def make_evaluator(segments: np.ndarray, radius: np.ndarray, blend: float, h: float,
-                   margin: float | None = None) -> StrutEvaluator:
+                   margin: float | None = None) -> StrutEvaluator | None:
+    """Evaluator of the beams, or None when there are none (no struts left after fitting
+    them to the skin): the field is then "far" everywhere."""
+    if len(segments) == 0:
+        return None
     reach = float(np.max(radius)) + (strut_margin(blend, h) if margin is None else margin)
     return StrutEvaluator(segments, radius, blend, reach, min_spacing=h)
 
@@ -149,32 +156,69 @@ def strut_field(grid: Grid, body_sdf: np.ndarray, segments: np.ndarray, radius: 
     # Values are needed up to one voxel above zero (for interpolation) and up to the
     # blend radius (for the smooth union with the skin).
     margin = strut_margin(blend, h) if margin is None else margin
-    reach = float(radius.max()) + margin
     field = np.full(grid.shape, np.float32(margin), dtype=np.float32)
-    if len(segments) == 0:
+    if len(segments) == 0:  # no beams (radius is empty too): "far" everywhere
         return field
+    reach = float(radius.max()) + margin
 
-    # Voxels close enough to a beam to matter.
-    fine, _ = sample_segments(segments, 0.9 * h)
-    index = np.rint(grid.to_index(fine)).astype(np.int64)
-    inside_grid = ((index >= 0) & (index < np.asarray(grid.shape))).all(axis=1)
-    index = index[inside_grid]
-    occupied = np.zeros(grid.shape, dtype=bool)
-    occupied[index[:, 0], index[:, 1], index[:, 2]] = True
-    near = ndimage.distance_transform_edt(~occupied) * h <= reach + blend + h
-    del occupied
-    nodes = np.nonzero(near & (body_sdf < h))
-    del near
+    nodes = _nodes_near(grid, body_sdf, segments, reach + blend + h)
     job.report(0.2, "Building struts")
 
     evaluate = evaluator or StrutEvaluator(segments, radius, blend, reach, min_spacing=h)
-    total = len(nodes[0])
+    total = len(nodes)
     values = np.empty(total, dtype=np.float32)
     def work(start: int, stop: int) -> None:
-        block = tuple(axis[start:stop] for axis in nodes)
+        block = np.unravel_index(nodes[start:stop], grid.shape)
         values[start:stop] = evaluate(grid.points(block))
 
     run_chunks(work, total, CHUNK,
                done=lambda stop: job.report(0.2 + 0.8 * stop / total, "Building struts"))
-    field[nodes] = np.minimum(values, np.float32(margin))
+    field.reshape(-1)[nodes] = np.minimum(values, np.float32(margin))
     return field
+
+
+COARSE = 2  # grid nodes per coarse cell (each axis) for the first, rough search
+
+
+def _nodes_near(grid: Grid, body_sdf: np.ndarray, segments: np.ndarray,
+                limit: float) -> np.ndarray:
+    """Flat indices of the nodes in or next to the body (sdf below one voxel) that lie
+    within `limit` of a voxel holding a point of a beam axis.
+
+    The same nodes as a distance transform of those voxels over the whole grid would
+    give, with less memory: that transform holds about 30 bytes per grid node (its
+    feature transform and float64 distances), more than any other step. Here it runs on
+    a grid COARSE times coarser, which finds a superset of the nodes (a node and the
+    voxel near it are each at most half a coarse cell's diagonal from their cells'
+    centres), and the exact distance to the voxels is then checked for those nodes only."""
+    h = grid.h
+    shape = np.asarray(grid.shape)
+    fine, _ = sample_segments(segments, 0.9 * h)
+    index = np.rint(grid.to_index(fine)).astype(np.int64)
+    index = np.unique(index[((index >= 0) & (index < shape)).all(axis=1)], axis=0)
+    if len(index) == 0:
+        return np.zeros(0, dtype=np.int64)
+    coarse_shape = tuple(int(v) for v in -(-shape // COARSE))
+    occupied = np.zeros(coarse_shape, dtype=bool)
+    occupied[tuple((index // COARSE).T)] = True
+    # Coarse cell centres are at most sqrt(3)/2 * (COARSE - 1) voxels from their nodes.
+    slack = np.sqrt(3.0) * (COARSE - 1) * h
+    close = ndimage.distance_transform_edt(~occupied) * (COARSE * h) <= limit + slack
+    del occupied
+    for axis in range(3):
+        close = np.repeat(close, COARSE, axis=axis)
+    close = close[:shape[0], :shape[1], :shape[2]]
+    candidates = np.flatnonzero(close & (body_sdf < h))
+    del close
+    # Exact check, as the distance transform measures it: Euclidean distance in voxels
+    # between node and voxel indices, times the voxel size.
+    tree = cKDTree(index.astype(np.float64))
+    keep = np.zeros(len(candidates), dtype=bool)
+
+    def work(start: int, stop: int) -> None:
+        at = np.column_stack(np.unravel_index(candidates[start:stop], grid.shape)).astype(np.float64)
+        distance, _ = tree.query(at, k=1, workers=kd_workers())
+        keep[start:stop] = distance * h <= limit
+
+    run_chunks(work, len(candidates), CHUNK)
+    return candidates[keep]
