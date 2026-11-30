@@ -54,3 +54,8 @@ List findings most severe first. For each: the file and line, what is wrong, and
 concrete case where it fails (input, settings, what comes out). Separate real bugs from
 style remarks, and say plainly when you found nothing. If you ran tests, give the command
 and the result.
+
+End the report with exactly one line, `VERDICT: APPROVED` or `VERDICT: NEEDS_WORK`.
+NEEDS_WORK when any real bug or broken invariant remains (a missing test or doc entry for
+the change counts); style remarks alone do not. With NEEDS_WORK, list above the verdict
+the issues the engineer must fix, numbered, so they can be sent back as they are.

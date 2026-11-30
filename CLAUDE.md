@@ -93,6 +93,14 @@ problem of the shape from a problem of the meshing (see `DECISIONS.md` 159–162
 `.claude/agents/` holds `architect` (plans, read-only), `engineer` (implements, tests,
 documents, commits) and `reviewer` (reviews diffs against the invariants, read-only).
 
+## Workflow
+
+For every feature or fix:
+1. Engineer implements.
+2. Reviewer reviews.
+3. If VERDICT is NEEDS_WORK, send the issues back to the engineer and repeat.
+4. Stop after 3 rounds max; if still failing, stop and summarize for me.
+
 ## Repository rules
 
 - Work on a feature branch and commit there; merge to `main` only when the user approves.
