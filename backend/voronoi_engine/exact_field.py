@@ -93,7 +93,7 @@ class ExactField:
                         if in_skin:
                             from .generate import with_kept_edges
                             reach = member_reach(s, h, edge_rounding_range(s, h)[1])
-                            to_edges = self.keep(p)
+                            to_edges = self.keep(p, np.clip(-inner[band], 0.0, None))
                             band_rounding = rounding_near_edges(to_edges, s, h)
                             wall[band] = with_kept_edges(wall[band], inner[band], to_edges, s,
                                                          skin_depth[band] if np.ndim(skin_depth) else skin_depth,
@@ -134,7 +134,7 @@ class ExactField:
             depth_e = member_depth(s)
             reach = member_reach(s, h, edge_rounding_range(s, h)[1])  # as in generate
             close = np.flatnonzero((d > -(depth_e + 2 * h + self.keep_rounding + blend)) & (d < 2 * h))
-            to_edges = self.keep(points[close])
+            to_edges = self.keep(points[close], np.clip(-d[close], 0.0, None))
             near = within_reach(to_edges, reach)
             close = close[near]
             if len(close):

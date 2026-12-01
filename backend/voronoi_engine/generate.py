@@ -151,10 +151,9 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                 f"{model_edges.count} edges to pick). Clear the kept edges, or load the model "
                 "the settings were saved for.")
         keep_reach = member_reach(settings, h, edge_rounding_range(settings, min_h)[1])
-        # Sharp edges as lines, curved edges as their own facets (KeptEdges).
-        facets = model_edges.curved_faces_of(settings.keep_edges)
-        keep_edges = KeptEdges(model_edges.sharp_segments_of(settings.keep_edges),
-                               mesh.vertices[mesh.faces[facets]], h, keep_reach)
+        # Sharp edges as lines, curved edges from their own facets and borders (KeptEdges).
+        keep_edges = KeptEdges(model_edges.sharp_segments_of(settings.keep_edges), mesh.vertices, mesh.faces,
+                               model_edges.curved_faces_of(settings.keep_edges), h, keep_reach)
 
     if surface != "none":
         nominal = settings.rib_width if surface == "rib_lattice" else settings.shell_thickness
@@ -268,7 +267,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
         job.report(0.72, "Adding struts along the kept edges")
         depth_e = member_depth(settings)
         nodes = np.flatnonzero((d > -(depth_e + 2 * h + rounding + blend)) & (d < 2 * h))
-        to_edges = keep_edges(grid.points(np.unravel_index(nodes, grid.shape)))
+        to_edges = keep_edges(grid.points(np.unravel_index(nodes, grid.shape)), np.clip(-d.flat[nodes], 0.0, None))
         close = within_reach(to_edges, keep_reach)
         nodes = np.unravel_index(nodes[close], grid.shape)
         members = kept_member(d[nodes].astype(np.float64), select(to_edges, close), settings.keep_width,
@@ -551,7 +550,7 @@ def _skin_field(surface: str, settings: Settings, body: BodyField, depth, thickn
             wall = pattern.wall_distance(points, RECESS_ROUNDING * local_cell) - half_width
     if keep is not None:
         # Next to kept edges the rounding is at least two voxels (edge_rounding_range).
-        to_edges = keep(points)
+        to_edges = keep(points, np.clip(-inner[band], 0.0, None))
         rounding = rounding_near_edges(to_edges, settings, min_h)
         nominal = np.float32(settings.rib_width if surface == "rib_lattice" else settings.shell_thickness)
         full = lambda value: np.broadcast_to(value, grid.shape) if np.ndim(value) else value  # noqa: E731
