@@ -144,19 +144,24 @@ def test_an_inside_corner_is_not_filled() -> None:
     assert np.abs(filled - corner)[np.abs(corner) < H].max() < 0.25 * H
 
 
-def test_gap_filler_leaves_nodes_without_gap_unchanged() -> None:
-    """Where g is 0 the field is not touched (the filler used to lower empty-side values
-    below two voxels everywhere once any gap existed)."""
+def test_gap_filler_does_not_change_the_shape_where_there_is_no_gap() -> None:
+    """Where g is 0 the filler (one voxel above zero) only eases the empty side's values
+    toward one voxel: material stays material, empty stays empty, and the material
+    side's values do not change at all."""
     rng = np.random.default_rng(1)
-    field = rng.uniform(-H, 2 * H, size=(12, 10, 8)).astype(np.float32)
+    field = rng.uniform(-2 * H, 3 * H, size=(12, 10, 8)).astype(np.float32)
     gaps = np.zeros(field.shape, dtype=np.float32)
     gaps[3:5, 3:5, 3:5] = 0.8
     filled = gap_fill.apply(field.copy(), gaps, H)
-    assert np.array_equal(filled[gaps == 0], field[gaps == 0])
+    free = gaps == 0
+    assert np.array_equal(filled[free] < 0, field[free] < 0)
+    assert np.array_equal(filled[free & (field < 0)], field[free & (field < 0)])
+    assert (filled[free] <= np.maximum(field[free], 0)).all()
+    assert (filled[free & (field >= 0)] <= H + 1e-6).all()
     assert (filled[gaps > 0] <= field[gaps > 0]).all()
-    # The same at points (the exact field), and it fades in without a step from g = 0.
-    points = gap_fill.apply(field[:, 0, 0].copy(), np.full(12, 1e-4, dtype=np.float32), H)
-    assert np.abs(points - field[:, 0, 0]).max() < 0.01 * H
+    # The same at points (the exact field), value for value.
+    points = gap_fill.apply(field[:, 0, 0].copy(), gaps[:, 0, 0].copy(), H)
+    assert np.array_equal(points, filled[:, 0, 0])
 
 
 def test_gap_search_and_filler_do_not_depend_on_the_slabs(monkeypatch) -> None:

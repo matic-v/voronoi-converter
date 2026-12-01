@@ -31,9 +31,6 @@ DIRECTIONS = [(1, 0, 0), (0, 1, 0), (0, 0, 1),
               (1, 1, 0), (1, -1, 0), (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1)]
 
 
-FADE = 0.05  # the filler fades in over g from 0 to this (no step where g starts)
-
-
 def narrow_gaps(field: np.ndarray, inside: np.ndarray, h: float) -> np.ndarray | None:
     """Smooth gap field `g` on the grid (float32, 0..1), or None if there is no gap.
     `inside`: nodes inside the part (gaps outside it are not filled).
@@ -91,26 +88,24 @@ def _shifted(padded: np.ndarray, offset, shape) -> np.ndarray:
 
 def apply(field: np.ndarray, gaps: np.ndarray | None, h: float) -> np.ndarray:
     """The field with the narrow gaps filled, changed in place (on the grid, or at points
-    with `gaps` already sampled there).
+    with `gaps` already sampled there), slab by slab on the grid.
 
-    Only where g > 0: where g is 0 the filler would be one voxel above zero and still
-    lower the field's empty-side values below two voxels (+0.5 voxel became 0.44), which
-    shifted surfaces near any gap's zero level slightly. The filler fades in over g from
-    0 to FADE, so it starts without a step."""
+    The filler is joined everywhere once a gap exists, also where g is 0. There it is one
+    voxel above zero: it does not change the shape (a value at or above zero stays at or
+    above zero, so the zero level is the same), but it eases the empty side's values
+    toward one voxel (+0.5 voxel becomes 0.44, +2 voxels and more become 1). Marching
+    cubes interpolates those values, so its points start nearer the exact surface where
+    the field is steep. Restricting the filler to g > 0 (tried in DECISIONS 166) was
+    0.001 mm closer on average on unsmoothed meshes, but on Matic's part left 1,857
+    points more than 0.1 mm off the exact shape after smoothing instead of 1,775
+    (DECISIONS 170)."""
     if gaps is None:
         return field
     from .strut_field import smooth_min
 
     for s in (slabs(field.shape) if field.ndim == 3 else (slice(None),)):
-        g_all = gaps[s]
-        where = g_all > 0
-        if not where.any():
-            continue
-        value, g = field[s][where], g_all[where]
-        filler = (np.float32(h / THRESHOLD) * (np.float32(THRESHOLD) - g)).astype(field.dtype)
-        filled = smooth_min(value, filler, h)
-        fade = np.minimum(g / np.float32(FADE), 1.0).astype(field.dtype)
-        field[s][where] = value + fade * (filled - value)
+        filler = (np.float32(h / THRESHOLD) * (np.float32(THRESHOLD) - gaps[s])).astype(field.dtype)
+        field[s] = smooth_min(field[s], filler, h)
     return field
 
 

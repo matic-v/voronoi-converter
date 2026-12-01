@@ -91,8 +91,8 @@ _NO_STRUTS_LEFT = ("No struts are left inside the part: the skin takes up all th
                    "struts had, so the result is the skin only. Use a smaller interior cell "
                    "size or a thinner skin.")
 _NO_STRUTS_SELF_SUPPORTING = ("No struts are left once they are made self-supporting, so the "
-                              "result is the skin only. Use a smaller interior cell size or "
-                              "allow a larger overhang angle or bridge.")
+                              "result is the skin only. Use a smaller interior cell size, or "
+                              "raise Max overhang angle or Max bridge length.")
 
 
 def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
