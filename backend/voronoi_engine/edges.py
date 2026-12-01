@@ -39,8 +39,6 @@ class ModelEdges:
     count: int  # number of model edges
     too_many: bool = False  # True when the mesh had more sharp edges than MAX_SEGMENTS
     curved_from: int | None = None  # ids from here on are curved edges (fillets, rounds)
-    # (F,) int64: the curved edge each triangle of the mesh belongs to (its facets), or -1.
-    face_edge: np.ndarray | None = None
 
     @property
     def sharp_count(self) -> int:
@@ -54,18 +52,6 @@ class ModelEdges:
         ids = np.asarray(sorted(set(int(i) for i in ids)), dtype=np.int64)
         return self.segments[np.isin(self.edge_of_segment, ids)]
 
-    def sharp_segments_of(self, ids) -> np.ndarray:
-        """Segments of the sharp edges among `ids` (curved edges are drawn from their faces)."""
-        return self.segments_of([i for i in ids if int(i) < self.sharp_count])
-
-    def curved_faces_of(self, ids) -> np.ndarray:
-        """Indices of the mesh triangles that form the curved edges among `ids`: the
-        facets of the fillet, round or hole wall itself."""
-        if self.face_edge is None:
-            return np.zeros(0, dtype=np.int64)
-        ids = np.asarray(sorted(set(int(i) for i in ids)), dtype=np.int64)
-        return np.flatnonzero(np.isin(self.face_edge, ids[ids >= self.sharp_count]))
-
     def lengths(self) -> np.ndarray:
         length = np.linalg.norm(self.segments[:, 1] - self.segments[:, 0], axis=1)
         return np.bincount(self.edge_of_segment, weights=length, minlength=self.count)
@@ -77,7 +63,7 @@ def find_edges(vertices: np.ndarray, faces: np.ndarray,
     numbers (so adding curved edges did not renumber them), curved edges follow."""
     mesh = _MeshEdges(vertices, faces)
     sharp_segments, sharp_ids, sharp_count = _sharp_edges(mesh, angle_deg)
-    curved_segments, curved_ids, curved_count, face_curved = _curved_edges(mesh, angle_deg)
+    curved_segments, curved_ids, curved_count = _curved_edges(mesh, angle_deg)
     total = len(sharp_segments) + len(curved_segments)
     if total > MAX_SEGMENTS:
         return ModelEdges(np.empty((0, 2, 3)), np.empty(0, dtype=np.int64), 0, too_many=True)
@@ -88,7 +74,6 @@ def find_edges(vertices: np.ndarray, faces: np.ndarray,
         np.concatenate([sharp_ids, curved_ids + sharp_count]),
         sharp_count + curved_count,
         curved_from=sharp_count,
-        face_edge=np.where(face_curved >= 0, face_curved + sharp_count, -1),
     )
 
 
@@ -137,11 +122,9 @@ def _sharp_edges(mesh: _MeshEdges, angle_deg: float):
 
 
 def _curved_edges(mesh: _MeshEdges, angle_deg: float):
-    """Fillets and rounds: strips of narrow flat pieces that turn the surface tightly.
-    Returns (segments, edge of each segment, edge count, edge of each face or -1); the
-    faces of an edge are all facets of the pieces in its strip."""
+    """Fillets and rounds: strips of narrow flat pieces that turn the surface tightly."""
+    nothing = np.empty((0, 2, 3)), np.empty(0, dtype=np.int64), 0
     face_count = len(mesh.faces)
-    nothing = np.empty((0, 2, 3)), np.empty(0, dtype=np.int64), 0, np.full(face_count, -1, dtype=np.int64)
     flat = mesh.angle < np.radians(FLAT_ANGLE_DEG)
     pieces, piece = connected_components(
         coo_matrix((np.ones(int(flat.sum()), dtype=bool), (mesh.f0[flat], mesh.f1[flat])),
@@ -190,8 +173,7 @@ def _curved_edges(mesh: _MeshEdges, angle_deg: float):
     number[kept[np.argsort(first_edge[kept], kind="stable")]] = np.arange(len(kept))
     curved_index = np.nonzero(curved)[0][chosen]
     segments = mesh.segments(np.isin(np.arange(len(mesh.key)), curved_index))
-    piece_edge = np.where(in_strip, number[strip], -1)
-    return segments, number[edge_strip[chosen]], int(len(kept)), piece_edge[piece]
+    return segments, number[edge_strip[chosen]], int(len(kept))
 
 
 def _piece_widths(mesh: _MeshEdges, piece: np.ndarray, pieces: int) -> np.ndarray:

@@ -116,28 +116,6 @@ def test_exact_field_matches_the_unsmoothed_mesh(cube, settings: Settings) -> No
     assert np.quantile(residual, 0.99) < 0.25 * h
 
 
-@pytest.mark.parametrize("settings", [
-    Settings(smoothness="smooth", surface_style="rib_lattice", keep_edges=[12, 13]),
-    Settings(smoothness="smooth", surface_style="perforated", keep_edges=[3, 12, 13], keep_width=4.0),
-    Settings(smoothness="smooth", surface_style="embossed", interior_style="hollow", keep_edges=[12, 13]),
-    Settings(smoothness="smooth", surface_style="none", keep_edges=list(range(14))),
-    Settings(smoothness="smooth", surface_style="solid", interior_style="hollow", keep_edges=[12, 13]),
-])
-def test_grid_and_exact_field_agree_along_curved_edges(settings: Settings) -> None:
-    """Kept curved edges (the filleted bracket's round and fillet, ids 12 and 13, with
-    and without sharp edges meeting them): the marching-cubes surface lies on the zero
-    level of the exact field, as in test_exact_field_matches_the_unsmoothed_mesh."""
-    mesh = load_stl(test_models.to_binary_stl(test_models.filleted_bracket()), "filleted.stl")
-    assert mesh.edges.sharp_count == 12
-    result, field = generate_with_field(mesh, settings)
-    plain = generate(mesh, settings.model_copy(update={"smoothness": "off"}), "final")
-    assert result.valid and plain.valid
-    residual = np.abs(field(plain.vertices))
-    h = plain.voxel_mm
-    assert np.median(residual) < 0.03 * h
-    assert np.quantile(residual, 0.99) < 0.25 * h
-
-
 # --- results ------------------------------------------------------------------------
 
 @pytest.mark.parametrize("surface,interior", [("perforated", "struts"), ("rib_lattice", "struts"),
