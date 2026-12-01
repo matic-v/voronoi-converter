@@ -197,14 +197,26 @@ def test_smoothness_warning_wording() -> None:
     assert "Draft" not in draft.split("triangles.")[-1]
 
 
-def test_smoothing_does_not_fold_triangles_over(cube) -> None:
-    """Every triangle of the smoothed mesh still faces the way its parent triangle did."""
+def test_smoothing_does_not_fold_triangles_over(cube, monkeypatch) -> None:
+    """Every triangle of the smoothed mesh still faces the way its parent triangle did.
+    The parents are the mesh the smoothing started from in the same run: a smoothed final
+    meshes slightly different grid values than an unsmoothed one (gap_fill.apply,
+    DECISIONS 170), so the unsmoothed final is no longer the same mesh."""
+    import voronoi_engine.generate as pipeline
     from voronoi_engine.smoothing import face_normals
     settings = Settings(surface_style="rib_lattice", cleanup="off")  # sharp-edged ribs: the hard case
-    plain = generate(cube, settings, "final")
+    start = {}
+    original = pipeline.smooth
+
+    def spy(vertices, faces, *args, **kwargs):
+        start["v"], start["f"] = vertices.copy(), faces.copy()
+        return original(vertices, faces, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "smooth", spy)
     smooth1 = generate(cube, settings.model_copy(update={"smoothness": "smooth"}), "final")
-    assert len(smooth1.faces) == 4 * len(plain.faces)  # nothing merged: order is parent-wise
-    parent = np.tile(face_normals(plain.vertices, plain.faces), (4, 1))
+    plain_vertices, plain_faces = start["v"], start["f"]
+    assert len(smooth1.faces) == 4 * len(plain_faces)  # nothing merged: order is parent-wise
+    parent = np.tile(face_normals(plain_vertices, plain_faces), (4, 1))
     child = face_normals(smooth1.vertices, smooth1.faces)
     assert (np.einsum("ij,ij->i", parent, child) > 0.0).all()
 

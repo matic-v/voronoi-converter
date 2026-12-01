@@ -147,7 +147,7 @@ def test_an_inside_corner_is_not_filled() -> None:
 def test_gap_filler_does_not_change_the_shape_where_there_is_no_gap() -> None:
     """Where g is 0 the filler (one voxel above zero) only eases the empty side's values
     toward one voxel: material stays material, empty stays empty, and the material
-    side's values do not change at all."""
+    side's values do not change at all. Without smoothing it is not applied there."""
     rng = np.random.default_rng(1)
     field = rng.uniform(-2 * H, 3 * H, size=(12, 10, 8)).astype(np.float32)
     gaps = np.zeros(field.shape, dtype=np.float32)
@@ -162,6 +162,13 @@ def test_gap_filler_does_not_change_the_shape_where_there_is_no_gap() -> None:
     # The same at points (the exact field), value for value.
     points = gap_fill.apply(field[:, 0, 0].copy(), gaps[:, 0, 0].copy(), H)
     assert np.array_equal(points, filled[:, 0, 0])
+    # For an unsmoothed final the filler acts only where g > 0, fading in from g = 0.
+    plain = gap_fill.apply(field.copy(), gaps, H, everywhere=False)
+    assert np.array_equal(plain[free], field[free])
+    assert np.allclose(plain[gaps > 0], filled[gaps > 0], rtol=0.0, atol=1e-6)
+    faint = gap_fill.apply(field[:, 0, 0].copy(), np.full(12, 1e-4, dtype=np.float32), H,
+                           everywhere=False)
+    assert np.abs(faint - field[:, 0, 0]).max() < 0.01 * H
 
 
 def test_gap_search_and_filler_do_not_depend_on_the_slabs(monkeypatch) -> None:
@@ -177,10 +184,11 @@ def test_gap_search_and_filler_do_not_depend_on_the_slabs(monkeypatch) -> None:
     for slabs in (one, lambda shape: grid_module.slabs(shape, nodes=31 * 17 * 2)):
         monkeypatch.setattr(gap_fill, "slabs", slabs)
         g = gap_fill.narrow_gaps(field, inside, H)
-        results.append((g, gap_fill.apply(field.copy(), g, H)))
-    (g1, f1), (g2, f2) = results
+        results.append((g, gap_fill.apply(field.copy(), g, H),
+                        gap_fill.apply(field.copy(), g, H, everywhere=False)))
+    (g1, f1, p1), (g2, f2, p2) = results
     assert g1 is not None and (g1 > 0).any()
-    assert np.array_equal(g1, g2) and np.array_equal(f1, f2)
+    assert np.array_equal(g1, g2) and np.array_equal(f1, f2) and np.array_equal(p1, p2)
 
 
 # --- kept edges: distance to a polyline ------------------------------------------------------

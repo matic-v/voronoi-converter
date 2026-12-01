@@ -148,5 +148,7 @@ class ExactField:
         if self.base_top is not None:
             solid = np.minimum(solid, points[:, 2] - self.base_top)
         if self.gaps is not None:
-            solid = gap_fill.apply(solid, gap_fill.sample(self.gaps, body.grid, points), h)
+            # Everywhere, as the grid of a smoothed final (the only one with an exact field).
+            solid = gap_fill.apply(solid, gap_fill.sample(self.gaps, body.grid, points), h,
+                                   everywhere=True)
         return np.maximum(solid, d)

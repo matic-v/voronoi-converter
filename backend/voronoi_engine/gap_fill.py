@@ -86,26 +86,42 @@ def _shifted(padded: np.ndarray, offset, shape) -> np.ndarray:
     return padded[tuple(slice(1 + o, 1 + o + n) for o, n in zip(offset, shape))]
 
 
-def apply(field: np.ndarray, gaps: np.ndarray | None, h: float) -> np.ndarray:
+FADE = 0.05  # restricted filler: fades in over g from 0 to this (no step where g starts)
+
+
+def apply(field: np.ndarray, gaps: np.ndarray | None, h: float,
+          everywhere: bool = True) -> np.ndarray:
     """The field with the narrow gaps filled, changed in place (on the grid, or at points
     with `gaps` already sampled there), slab by slab on the grid.
 
-    The filler is joined everywhere once a gap exists, also where g is 0. There it is one
-    voxel above zero: it does not change the shape (a value at or above zero stays at or
-    above zero, so the zero level is the same), but it eases the empty side's values
-    toward one voxel (+0.5 voxel becomes 0.44, +2 voxels and more become 1). Marching
-    cubes interpolates those values, so its points start nearer the exact surface where
-    the field is steep. Restricting the filler to g > 0 (tried in DECISIONS 166) was
-    0.001 mm closer on average on unsmoothed meshes, but on Matic's part left 1,857
-    points more than 0.1 mm off the exact shape after smoothing instead of 1,775
-    (DECISIONS 170)."""
+    Where g is 0 the filler is one voxel above zero. Joined there too (`everywhere`), it
+    does not change the shape (a value at or above zero stays at or above zero, so the
+    zero level is the same) but eases the empty side's values toward one voxel (+0.5
+    voxel becomes 0.44, +2 voxels and more become 1). That only moves where marching
+    cubes puts its points (DECISIONS 170): with smoothing, the eased values give starting
+    points from which the projection reaches the exact surface more often (Matic's part:
+    1,775 instead of 1,857 points more than 0.1 mm off); without smoothing the plain
+    values put the points nearer the surface (a hollow cube's flat cavity faces: 0.016 mm
+    deeper with the eased values). Otherwise the filler acts only where g > 0, fading in
+    over g from 0 to FADE so there is no step where g starts."""
     if gaps is None:
         return field
     from .strut_field import smooth_min
 
     for s in (slabs(field.shape) if field.ndim == 3 else (slice(None),)):
-        filler = (np.float32(h / THRESHOLD) * (np.float32(THRESHOLD) - gaps[s])).astype(field.dtype)
-        field[s] = smooth_min(field[s], filler, h)
+        if everywhere:
+            filler = (np.float32(h / THRESHOLD) * (np.float32(THRESHOLD) - gaps[s])).astype(field.dtype)
+            field[s] = smooth_min(field[s], filler, h)
+            continue
+        g_all = gaps[s]
+        where = g_all > 0
+        if not where.any():
+            continue
+        value, g = field[s][where], g_all[where]
+        filler = (np.float32(h / THRESHOLD) * (np.float32(THRESHOLD) - g)).astype(field.dtype)
+        filled = smooth_min(value, filler, h)
+        fade = np.minimum(g / np.float32(FADE), 1.0).astype(field.dtype)
+        field[s][where] = value + fade * (filled - value)
     return field
 
 

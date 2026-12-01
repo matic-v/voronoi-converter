@@ -288,7 +288,11 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
     if mode == "final" and surface != "none" and not (surface == "solid" and interior == "solid"):
         skin_layer = nominal * thickest + FILL_VOXELS * h + rounding + 2 * h
         gaps = gap_fill.narrow_gaps(solid, (d < 0) & (d > -skin_layer), h)
-    solid = gap_fill.apply(solid, gaps, h)
+    # Where there is no gap the filler only moves where marching cubes puts its points
+    # (the shape is the same): eased values suit a smoothed final, plain ones an
+    # unsmoothed one (gap_fill.apply). The exact field exists only when smoothing.
+    smoothed = mode == "final" and SMOOTHING_LEVELS[settings.smoothness] > 0
+    solid = gap_fill.apply(solid, gaps, h, everywhere=smoothed)
     solid = np.maximum(solid, d)  # never outside the original envelope
 
     job.report(0.72, "Removing loose fragments")
