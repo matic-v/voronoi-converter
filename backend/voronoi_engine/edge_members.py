@@ -31,20 +31,21 @@ def edge_distance(segments: np.ndarray, h: float, reach: float) -> StrutEvaluato
     The plain distance to the nearest piece creases wherever the nearest piece changes:
     between the parallel lines of a fillet's band and on the inside of every bend. A
     blend of one voxel rounds those creases (without it, Matic's part had 2,150 points
-    more than 0.1 mm off its exact shape instead of 1,889). But a smooth minimum of two
+    more than 0.1 mm off its exact shape instead of 1,815). But a smooth minimum of two
     pieces that continue each other in a straight line lowers the distance at their
     joint only: on a straight edge in 2 or 5 mm pieces it put a bump of 0.09-0.125 mm
     on the strip at every joint, and with 0.5 mm pieces it widened the whole strip by
     0.17-0.2 mm. So straight runs are first joined into one piece (merge_collinear);
-    only pieces that meet at an angle are blended."""
+    only pieces that meet at an angle are blended. Along a curved edge the blend still
+    lowers the distance everywhere: the strip there is 0.13-0.17 mm wider than set."""
     segments = merge_collinear(segments)
     return make_evaluator(segments, np.zeros(len(segments)), KEEP_BLEND_VOXELS * h, h, margin=reach)
 
 
 def merge_collinear(segments: np.ndarray, tolerance: float = COLLINEAR_MM) -> np.ndarray:
     """The pieces with every straight run (pieces end to end, only two meeting at each
-    joint, all on one line to within `tolerance`) joined into a single piece. The union
-    of the pieces, and so the distance to them, does not change."""
+    joint, every end on one line to within `tolerance`) joined into a single piece. The
+    union of the pieces, and so the distance to them, does not change (to `tolerance`)."""
     if len(segments) < 2:
         return segments
     ends = segments.reshape(-1, 3)
@@ -93,7 +94,20 @@ def merge_collinear(segments: np.ndarray, tolerance: float = COLLINEAR_MM) -> np
         pick = t == value[run][:, None]  # the end(s) furthest along the run
         piece, corner = np.nonzero(pick)
         out[run[piece], side] = segments[piece, corner]
-    return out
+    # Straightness was checked joint by joint: a gently curved chain passes every joint
+    # (a 1000 mm radius in 0.3 mm pieces bends by 0.00005 mm per joint) but drifts away
+    # from its chord (1.25 mm over 100 mm). A run is merged only if every end of its
+    # pieces lies on the merged line; otherwise its pieces stay as they were.
+    a, b = out[run, 0], out[run, 1]
+    axis = (b - a) / np.maximum(np.linalg.norm(b - a, axis=1), 1e-300)[:, None]
+    drift = np.zeros(len(segments))
+    for corner in (0, 1):
+        r = segments[:, corner] - a
+        drift = np.maximum(drift, np.linalg.norm(
+            r - np.einsum("ij,ij->i", r, axis)[:, None] * axis, axis=1))
+    bent = np.zeros(runs, dtype=bool)
+    np.logical_or.at(bent, run, drift >= tolerance)
+    return np.concatenate([out[~bent], segments[bent[run]]])
 
 
 def member_field(d: np.ndarray, to_edge: np.ndarray, width: float, depth: float,

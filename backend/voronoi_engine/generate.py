@@ -84,11 +84,15 @@ class GenerationResult:
         }
 
 
-# Struts were placed but none is left once they are fitted to the skin (all of them lay
-# in or beyond it) or made self-supporting: the result is the skin alone.
-_NO_STRUTS_LEFT = ("No struts are left inside the part: the skin is as deep as the space "
-                   "the struts had, so the result is the skin only. Use a smaller interior "
-                   "cell size or a thinner skin.")
+# Struts were placed but none is left once they are fitted to an open skin (all of them
+# lay in or beyond it), or once they are made self-supporting (long flat bridges and
+# nodes nothing can hold were removed): the result is the skin alone.
+_NO_STRUTS_LEFT = ("No struts are left inside the part: the skin takes up all the room the "
+                   "struts had, so the result is the skin only. Use a smaller interior cell "
+                   "size or a thinner skin.")
+_NO_STRUTS_SELF_SUPPORTING = ("No struts are left once they are made self-supporting, so the "
+                              "result is the skin only. Use a smaller interior cell size or "
+                              "allow a larger overhang angle or bridge.")
 
 
 def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
@@ -227,7 +231,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                     raise GenerationError(
                         "No struts are left inside the part once they are made self-supporting. "
                         "Use a smaller interior cell size or add a skin.")
-                warnings.append(_NO_STRUTS_LEFT)
+                warnings.append(_NO_STRUTS_SELF_SUPPORTING)
         # Radius at both ends of every strut (it tapers linearly when thickness is graded).
         end_radius = radius * grading.thickness_scale(edges.reshape(-1, 3)).reshape(-1, 2)
         evaluator = make_evaluator(edges, end_radius, blend, h)  # None without struts

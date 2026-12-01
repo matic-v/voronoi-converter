@@ -159,6 +159,25 @@ def test_gap_filler_leaves_nodes_without_gap_unchanged() -> None:
     assert np.abs(points - field[:, 0, 0]).max() < 0.01 * H
 
 
+def test_gap_search_and_filler_do_not_depend_on_the_slabs(monkeypatch) -> None:
+    """narrow_gaps and apply work slab by slab (one node of overlap); many small slabs
+    must give the same values as one slab. (grid.slabs binds its default size at import,
+    so gap_fill.slabs itself is replaced.)"""
+    from voronoi_engine import grid as grid_module
+    rng = np.random.default_rng(3)
+    field = (5 * ndimage.gaussian_filter(rng.normal(size=(23, 31, 17)), 1.2)).astype(np.float32)
+    inside = rng.uniform(size=field.shape) < 0.8
+    one = lambda shape: grid_module.slabs(shape, nodes=10**9)  # noqa: E731
+    results = []
+    for slabs in (one, lambda shape: grid_module.slabs(shape, nodes=31 * 17 * 2)):
+        monkeypatch.setattr(gap_fill, "slabs", slabs)
+        g = gap_fill.narrow_gaps(field, inside, H)
+        results.append((g, gap_fill.apply(field.copy(), g, H)))
+    (g1, f1), (g2, f2) = results
+    assert g1 is not None and (g1 > 0).any()
+    assert np.array_equal(g1, g2) and np.array_equal(f1, f2)
+
+
 # --- kept edges: distance to a polyline ------------------------------------------------------
 
 @pytest.mark.parametrize("piece", [0.5, 2.0, 5.0])
@@ -200,6 +219,23 @@ def test_straight_runs_are_joined_and_bends_still_blended() -> None:
     distance = edge_distance(pieces, h, reach=3.0)
     inside = np.array([[9.25, 0.75, 0.0]])
     assert distance(inside)[0] == pytest.approx(0.75 - KEEP_BLEND_VOXELS * h / 4.0)
+
+
+def test_a_gently_curved_chain_is_not_merged_into_its_chord() -> None:
+    """Radius 1000 mm in 0.3 mm pieces over 100 mm: each joint is straight to within the
+    tolerance, but the chain is 1.25 mm off its chord, so it must stay in pieces."""
+    from voronoi_engine.edge_members import merge_collinear
+    angle = np.linspace(0.0, 0.1, 334)  # 100 mm of a 1000 mm radius, 333 pieces
+    arc = np.column_stack([1000.0 * np.sin(angle), 1000.0 * (1.0 - np.cos(angle)),
+                           np.zeros_like(angle)])
+    pieces = np.stack([arc[:-1], arc[1:]], axis=1)
+    merged = merge_collinear(pieces)
+    assert len(merged) == len(pieces)
+    # A straight run next to it is still joined.
+    x = np.linspace(0.0, 10.0, 21)
+    run = np.column_stack([x, np.full_like(x, 50.0), np.zeros_like(x)])
+    both = merge_collinear(np.concatenate([pieces, np.stack([run[:-1], run[1:]], axis=1)]))
+    assert len(both) == len(pieces) + 1
 
 
 # --- strut_field ------------------------------------------------------------------------------

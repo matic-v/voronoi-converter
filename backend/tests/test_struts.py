@@ -261,3 +261,32 @@ def test_axis_graded_skin_on_a_solid_core(meshes, surface: str) -> None:
                                                   grading_mode="z", grading_strength=80,
                                                   grading_target="thickness"), "preview")
     assert result.valid
+
+
+def _no_struts_held(edges, body, **kwargs):
+    """Stands in for make_self_supporting removing every strut (flat bridges, nodes
+    nothing can hold)."""
+    from voronoi_engine.supports import SupportReport
+    return edges[:0], SupportReport()
+
+
+def test_no_struts_left_after_making_them_self_supporting_gives_its_own_warning(
+        meshes, monkeypatch) -> None:
+    import voronoi_engine.generate as pipeline
+    monkeypatch.setattr(pipeline, "make_self_supporting", _no_struts_held)
+    result = generate(meshes["cube_50"], Settings(surface_style="perforated", interior_style="struts",
+                                                  self_supporting=True), "preview")
+    assert result.valid
+    assert any(w.startswith("No struts are left once they are made self-supporting")
+               for w in result.warnings)
+    assert not any(w.startswith("No struts are left inside the part") for w in result.warnings)
+
+
+def test_no_struts_left_after_making_them_self_supporting_without_a_skin_is_an_error(
+        meshes, monkeypatch) -> None:
+    import voronoi_engine.generate as pipeline
+    from voronoi_engine.generate import GenerationError
+    monkeypatch.setattr(pipeline, "make_self_supporting", _no_struts_held)
+    with pytest.raises(GenerationError, match="made self-supporting"):
+        generate(meshes["cube_50"], Settings(surface_style="none", interior_style="struts",
+                                             self_supporting=True), "preview")
