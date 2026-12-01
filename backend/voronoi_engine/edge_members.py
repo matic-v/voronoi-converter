@@ -20,16 +20,80 @@ import numpy as np
 from .strut_field import StrutEvaluator, make_evaluator, smooth_max, smooth_min
 
 
+KEEP_BLEND_VOXELS = 1.0  # blend between the pieces of the kept edges (voxels)
+COLLINEAR_MM = 1e-4  # a piece this close to its neighbour's line continues it straight
+
+
 def edge_distance(segments: np.ndarray, h: float, reach: float) -> StrutEvaluator:
-    """Distance to the kept edges (polylines of short pieces), for the grid and the
-    exact field alike: the plain distance to the nearest piece, with no blend between
-    pieces. A smooth minimum of two collinear pieces lowers the distance at their joint
-    only: on a straight edge in 2 or 5 mm pieces it put a bump of 0.09-0.125 mm on the
-    strip at every joint, and with 0.5 mm pieces it widened the whole strip by
-    0.17-0.2 mm. On a curved edge the plain distance ripples by no more than the
-    polyline's own facets (0.003 mm at a 20 mm radius in 0.7 mm pieces; 0.02 mm at 3 mm,
-    where the blend gained under 0.016 mm)."""
-    return make_evaluator(segments, np.zeros(len(segments)), 0.0, h, margin=reach)
+    """Distance to the kept edges (pieces of polylines, and for a fillet a band of
+    parallel lines), for the grid and the exact field alike.
+
+    The plain distance to the nearest piece creases wherever the nearest piece changes:
+    between the parallel lines of a fillet's band and on the inside of every bend. A
+    blend of one voxel rounds those creases (without it, Matic's part had 2,150 points
+    more than 0.1 mm off its exact shape instead of 1,889). But a smooth minimum of two
+    pieces that continue each other in a straight line lowers the distance at their
+    joint only: on a straight edge in 2 or 5 mm pieces it put a bump of 0.09-0.125 mm
+    on the strip at every joint, and with 0.5 mm pieces it widened the whole strip by
+    0.17-0.2 mm. So straight runs are first joined into one piece (merge_collinear);
+    only pieces that meet at an angle are blended."""
+    segments = merge_collinear(segments)
+    return make_evaluator(segments, np.zeros(len(segments)), KEEP_BLEND_VOXELS * h, h, margin=reach)
+
+
+def merge_collinear(segments: np.ndarray, tolerance: float = COLLINEAR_MM) -> np.ndarray:
+    """The pieces with every straight run (pieces end to end, only two meeting at each
+    joint, all on one line to within `tolerance`) joined into a single piece. The union
+    of the pieces, and so the distance to them, does not change."""
+    if len(segments) < 2:
+        return segments
+    ends = segments.reshape(-1, 3)
+    _, node = np.unique(np.round(ends / tolerance), axis=0, return_inverse=True)
+    node = node.reshape(-1, 2)
+    count = np.bincount(node.ravel())
+    # Joints where exactly two pieces meet: pair the two pieces at each.
+    owner = np.repeat(np.arange(len(segments)), 2)
+    order = np.argsort(node.ravel(), kind="stable")
+    flat = node.ravel()[order]
+    first = np.flatnonzero(np.r_[True, flat[1:] != flat[:-1]])
+    joint = first[count[flat[first]] == 2]
+    p, q = owner[order][joint], owner[order][joint + 1]
+    keep = p != q
+    p, q = p[keep], q[keep]
+    # Straight: both ends of q lie on p's line (within the tolerance).
+    a, b = segments[p, 0], segments[p, 1]
+    axis = (b - a) / np.maximum(np.linalg.norm(b - a, axis=1), 1e-300)[:, None]
+
+    def off_line(x: np.ndarray) -> np.ndarray:
+        r = x - a
+        return np.linalg.norm(r - np.einsum("ij,ij->i", r, axis)[:, None] * axis, axis=1)
+
+    straight = (off_line(segments[q, 0]) < tolerance) & (off_line(segments[q, 1]) < tolerance)
+    if not straight.any():
+        return segments
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    n = len(segments)
+    links = coo_matrix((np.ones(int(straight.sum())), (p[straight], q[straight])), shape=(n, n))
+    runs, run = connected_components(links, directed=False)
+    # Each run is straight: its two outermost ends along the line make the new piece.
+    out = np.empty((runs, 2, 3))
+    direction = segments[:, 1] - segments[:, 0]
+    reference = np.zeros((runs, 3))
+    reference[run] = direction  # any piece's direction stands for the run's
+    origin = np.zeros((runs, 3))
+    origin[run] = segments[:, 0]
+    t = np.einsum("ijk,ik->ij", segments - origin[run][:, None, :], reference[run])
+    lo = np.full(runs, np.inf)
+    hi = np.full(runs, -np.inf)
+    np.minimum.at(lo, run, t.min(axis=1))
+    np.maximum.at(hi, run, t.max(axis=1))
+    for side, value in ((0, lo), (1, hi)):
+        pick = t == value[run][:, None]  # the end(s) furthest along the run
+        piece, corner = np.nonzero(pick)
+        out[run[piece], side] = segments[piece, corner]
+    return out
 
 
 def member_field(d: np.ndarray, to_edge: np.ndarray, width: float, depth: float,

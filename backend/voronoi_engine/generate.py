@@ -149,7 +149,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
         segments = model_edges.segments_of(settings.keep_edges)
         keep_reach = member_reach(settings, h, edge_rounding_range(settings, min_h)[1])
         zero = np.zeros(len(segments))
-        keep_edges = edge_distance(segments, h, keep_reach)  # no blend between pieces
+        keep_edges = edge_distance(segments, h, keep_reach)  # blended only where pieces bend
         to_edges = strut_field(grid, d, segments, zero, 0.0, evaluator=keep_edges, margin=keep_reach)
 
     if surface != "none":

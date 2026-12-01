@@ -184,6 +184,24 @@ def test_kept_edge_distance_does_not_ripple_along_a_straight_edge(piece: float) 
     assert np.abs(field.reshape(-1)[along] - exact[along]).max() < 1e-5
 
 
+def test_straight_runs_are_joined_and_bends_still_blended() -> None:
+    from voronoi_engine.edge_members import KEEP_BLEND_VOXELS, merge_collinear
+    x = np.arange(0.0, 10.0 + 1e-9, 0.5)
+    run = np.column_stack([x, np.zeros_like(x), np.zeros_like(x)])
+    up = np.array([[10.0, 0.0, 0.0], [10.0, 4.0, 0.0], [10.0, 8.0, 0.0]])
+    pieces = np.concatenate([np.stack([run[:-1], run[1:]], axis=1)[::-1],
+                             np.stack([up[:-1], up[1:]], axis=1)])
+    merged = merge_collinear(pieces)
+    assert len(merged) == 2
+    assert sorted(map(tuple, np.round(merged.reshape(-1, 3), 9))) == \
+        sorted([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 8.0, 0.0)])
+    # At the right-angled bend the pieces are blended (the crease inside it is rounded).
+    h = 0.5
+    distance = edge_distance(pieces, h, reach=3.0)
+    inside = np.array([[9.25, 0.75, 0.0]])
+    assert distance(inside)[0] == pytest.approx(0.75 - KEEP_BLEND_VOXELS * h / 4.0)
+
+
 # --- strut_field ------------------------------------------------------------------------------
 
 def test_nodes_near_beams_match_a_full_distance_transform() -> None:

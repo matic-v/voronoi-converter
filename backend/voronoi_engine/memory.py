@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 
-# Measured peak of the pipeline is about 88 bytes per grid node (several float32
-# fields, labels and masks alive at once, plus the mesh).
+# Measured peak of the pipeline (DECISIONS 166): 67 bytes per grid node on a grid at the
+# Fine limit (sphere 120 mm, 47 million nodes; several float32 fields and masks alive at
+# once). Small grids carry a larger share of mesh memory per node (85-161 bytes at 4-8
+# million nodes), but they are far below the budget, so the margin stays.
 BYTES_PER_NODE = 96
 SHARE_OF_SYSTEM_MEMORY = 0.4
 MAX_BUDGET_MB = 8192
