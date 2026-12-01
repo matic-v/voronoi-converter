@@ -24,8 +24,8 @@ from .parallel import kd_workers
 from .progress import Job
 from .cleanup import STRENGTHS, clean_up, unfold_fins
 from .repair import repair, validate, weld_as_exported
-from .edge_members import (blend_used, edge_distance, edge_rounding_range, member_depth, member_field, member_in_skin,
-                           member_lateral, member_reach, rounding_near_edges)
+from .edge_members import (KeptEdges, blend_used, edge_rounding_range, kept_lateral, kept_member, member_depth,
+                           member_in_skin, member_reach, rounding_near_edges, select, within_reach)
 from .exact_field import ExactField
 from .settings import SMOOTHING_LEVELS, Settings
 from .smoothing import MAX_TRIANGLES, allowed_levels, max_triangles, smooth
@@ -142,7 +142,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
     rounding_wide = rounding
     # Kept edges: distance to them on the grid. With a patterned skin the skin draws them
     # (they are walls of its pattern); otherwise they are added after the interior.
-    keep_edges, to_edges, keep_reach = None, None, 0.0
+    keep_edges, keep_reach = None, 0.0
     if settings.keep_edges:
         model_edges = mesh.edges
         if max(settings.keep_edges) >= model_edges.count:
@@ -150,11 +150,11 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                 f"The kept edges in these settings do not match this model (it has "
                 f"{model_edges.count} edges to pick). Clear the kept edges, or load the model "
                 "the settings were saved for.")
-        segments = model_edges.segments_of(settings.keep_edges)
         keep_reach = member_reach(settings, h, edge_rounding_range(settings, min_h)[1])
-        zero = np.zeros(len(segments))
-        keep_edges = edge_distance(segments, h, keep_reach)  # blended only where pieces bend
-        to_edges = strut_field(grid, d, segments, zero, 0.0, evaluator=keep_edges, margin=keep_reach)
+        # Sharp edges as lines, curved edges as their own facets (KeptEdges).
+        facets = model_edges.curved_faces_of(settings.keep_edges)
+        keep_edges = KeptEdges(model_edges.sharp_segments_of(settings.keep_edges),
+                               mesh.vertices[mesh.faces[facets]], h, keep_reach)
 
     if surface != "none":
         nominal = settings.rib_width if surface == "rib_lattice" else settings.shell_thickness
@@ -168,9 +168,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                                               skin_depth if extra is None else skin_depth + extra,
                                               thickness_scale, grading,
                                cell_range, job.sub(0.35, 0.42),
-                               to_edges if member_in_skin(surface) else None, keep_reach, min_h)
-    if member_in_skin(surface):
-        to_edges = None  # drawn by the skin; free the memory
+                               keep_edges if member_in_skin(surface) else None, keep_reach, min_h)
 
     if interior == "solid":
         if skin is None or surface == "solid":
@@ -265,16 +263,18 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
         )
     del skin
 
-    if to_edges is not None and not member_in_skin(surface):
+    if keep_edges is not None and not member_in_skin(surface):
         # Kept edges as members of the lattice (a strut along the edge), joined like a strut.
         job.report(0.72, "Adding struts along the kept edges")
         depth_e = member_depth(settings)
-        nodes = np.nonzero((to_edges < keep_reach)
-                           & (d > -(depth_e + 2 * h + rounding + blend)) & (d < 2 * h))
-        members = member_field(d[nodes].astype(np.float64), to_edges[nodes].astype(np.float64),
-                               settings.keep_width, depth_e, rounding)
+        nodes = np.flatnonzero((d > -(depth_e + 2 * h + rounding + blend)) & (d < 2 * h))
+        to_edges = keep_edges(grid.points(np.unravel_index(nodes, grid.shape)))
+        close = within_reach(to_edges, keep_reach)
+        nodes = np.unravel_index(nodes[close], grid.shape)
+        members = kept_member(d[nodes].astype(np.float64), select(to_edges, close), settings.keep_width,
+                              depth_e, rounding, h)
+        del to_edges
         solid[nodes] = smooth_min(solid[nodes], members, blend)
-    del to_edges
 
     if settings.solid_base_thickness > 0:
         # Flat solid layer at the bottom of the part, for bed adhesion.
@@ -468,33 +468,33 @@ def _part(value, index, shape: tuple[int, int, int]):
     return np.broadcast_to(value, shape)[index] if np.ndim(value) else value
 
 
-def with_kept_edges(wall: np.ndarray, d: np.ndarray, to_edge: np.ndarray, settings: Settings,
-                    depth, reach: float, rounding, blend: float) -> np.ndarray:
+def with_kept_edges(wall: np.ndarray, d: np.ndarray, to_edges, settings: Settings,
+                    depth, nominal_depth, reach: float, rounding, blend: float, h: float) -> np.ndarray:
     """Pattern walls plus the kept-edge members, joined with the blend radius like rib
-    joints. `rounding` is a number or one radius per point (rounding_near_edges). Shared
-    by the voxel grid and the exact field."""
-    close = to_edge < reach
+    joints. `to_edges` are KeptEdges' distances; `depth` is the skin depth (with the
+    extra depth of thin walls), `nominal_depth` without it; `rounding` is a number or one
+    radius per point (rounding_near_edges). Shared by the voxel grid and the exact field."""
+    close = within_reach(to_edges, reach)
     if not close.any():
         return wall
     wall = wall.copy()
-    depth_close = depth[close] if np.ndim(depth) else depth
-    rounding_close = rounding[close] if np.ndim(rounding) else rounding
-    lateral = member_lateral(np.asarray(d[close], np.float64), np.asarray(to_edge[close], np.float64),
-                             settings.keep_width, depth_close, rounding_close)
+    pick = lambda value: value[close] if np.ndim(value) else value  # noqa: E731
+    lateral = kept_lateral(np.asarray(d[close], np.float64), select(to_edges, close), settings.keep_width,
+                           pick(depth), pick(nominal_depth), pick(rounding), h)
     wall[close] = smooth_min(wall[close], lateral.astype(wall.dtype), blend)
     return wall
 
 
 def _skin_field(surface: str, settings: Settings, body: BodyField, depth, thickness_scale,
                 grading: Grading, cell_range: tuple[float, float], job: Job,
-                to_edges: np.ndarray | None = None, keep_reach: float = 0.0,
+                keep: KeptEdges | None = None, keep_reach: float = 0.0,
                 min_h: float = 0.0):
     """Field of the skin (negative in material) for every surface style except None.
 
     Returns (skin field, surface pattern or None, band): the band holds the grid nodes
     where the pattern was evaluated. `depth` and `thickness_scale` are numbers, or
-    arrays over the grid when the thickness is graded. With `to_edges` (distance to the
-    kept edges on the grid) the kept edges are drawn as walls of the pattern.
+    arrays over the grid when the thickness is graded. With `keep` (the kept edges'
+    distances) the kept edges are drawn as walls of the pattern.
     """
     d, grid, h = body.sdf, body.grid, body.grid.h
     # Between the surface and its inward offset. The offset uses the blurred distance
@@ -519,7 +519,7 @@ def _skin_field(surface: str, settings: Settings, body: BodyField, depth, thickn
 
     # The pattern is only needed in the skin band (plus a margin for interpolation and
     # for the edge rounding). Outside it the skin is just the shell.
-    widest = edge_rounding_range(settings, min_h)[1] if to_edges is not None else rounding
+    widest = edge_rounding_range(settings, min_h)[1] if keep is not None else rounding
     band = np.nonzero((d > -(depth + 2 * h + widest)) & (d < 2 * h))
     points = grid.points(band)
     # Cell corners are rounded in proportion to the local cell size.
@@ -549,12 +549,16 @@ def _skin_field(surface: str, settings: Settings, body: BodyField, depth, thickn
             # Embossed: closed shell; cell interiors are recessed from the outside, and
             # the corner between recess floor and rib side is filleted.
             wall = pattern.wall_distance(points, RECESS_ROUNDING * local_cell) - half_width
-    if to_edges is not None:
+    if keep is not None:
         # Next to kept edges the rounding is at least two voxels (edge_rounding_range).
-        rounding = rounding_near_edges(to_edges[band], settings, min_h)
-        wall = with_kept_edges(wall, inner[band], to_edges[band], settings, at(
-            np.broadcast_to(depth, grid.shape) if np.ndim(depth) else depth), keep_reach, rounding,
-            blend_used(settings, min_h))
+        to_edges = keep(points)
+        rounding = rounding_near_edges(to_edges, settings, min_h)
+        nominal = np.float32(settings.rib_width if surface == "rib_lattice" else settings.shell_thickness)
+        full = lambda value: np.broadcast_to(value, grid.shape) if np.ndim(value) else value  # noqa: E731
+        wall = with_kept_edges(wall, inner[band], to_edges, settings, at(full(depth)),
+                               at(full(nominal * thickness_scale)), keep_reach, rounding,
+                               blend_used(settings, min_h), h)
+        del to_edges
     if surface == "embossed":
         wall = smooth_min(wall, d[band] + np.float32(settings.emboss_depth), rounding)
     # Shell minus holes / cells: the edges where they meet are rounded.

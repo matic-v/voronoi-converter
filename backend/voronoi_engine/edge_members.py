@@ -6,8 +6,11 @@ that runs exactly along the edge: on each face a band half the width wide and
 `depth` deep. The cells of the pattern end on it, struts join it, and nothing deeper
 inside the part is filled.
 
-For a curved (filleted) edge the "edge" is the band of lines along the fillet, so
-the whole fillet plus width / 2 on each side becomes the member.
+For a curved (filleted) edge the "edge" is the fillet itself: the facets of the input
+that form it (as edge detection groups them), so the whole fillet plus width / 2 on
+each side becomes the member. Its distance is the exact distance to those triangles
+(FacetDistance), found with a KD-tree of samples on them and a bound that proves the
+nearest triangle is among the candidates.
 
 The same function is used on the voxel grid and by the exact field for smoothing,
 so the two always describe the same shape.
@@ -17,27 +20,198 @@ from __future__ import annotations
 
 import numpy as np
 
-from .strut_field import StrutEvaluator, make_evaluator, smooth_max, smooth_min
+from scipy.spatial import cKDTree
+
+from .parallel import kd_workers, run_chunks
+from .strut_field import CHUNK, StrutEvaluator, make_evaluator, sample_segments, smooth_max, smooth_min
+from .surface import closest_point_on_triangle, sample_surface
 
 
 KEEP_BLEND_VOXELS = 1.0  # blend between the pieces of the kept edges (voxels)
 COLLINEAR_MM = 1e-4  # a piece this close to its neighbour's line continues it straight
+FACET_SPACING_VOXELS = 0.5  # spacing of the samples on a fillet's facets (voxels)
+FIRST_K = 8  # nearest samples tried first for the distance to the facets
+MAX_K = 256  # from this many samples on, all samples within range are taken (rare)
+SLACK_SPACINGS = 0.75  # no point of a triangle is further from its own samples (0.71 measured)
+
+
+def facet_samples(tri: np.ndarray, spacing: float) -> tuple[np.ndarray, np.ndarray]:
+    """Samples of each triangle (points, triangle of each): its inside (sample_surface),
+    its edges and its corners. Inside samples alone leave corners of wide triangles up
+    to 1.4 spacings from the nearest sample; with edges and corners no point of a
+    triangle is further than 0.71 spacing from one of its own samples (measured on
+    4,500 random triangles, 500 points each)."""
+    inside, face = sample_surface(tri, spacing)
+    edges = np.stack([tri, tri[:, [1, 2, 0]]], axis=2).reshape(-1, 2, 3)
+    on_edge, edge = sample_segments(edges, spacing)
+    return (np.concatenate([inside, on_edge, tri.reshape(-1, 3)]),
+            np.concatenate([face, edge // 3, np.repeat(np.arange(len(tri)), 3)]))
+
+
+class FacetDistance:
+    """Exact (unsigned) distance to a set of triangles, up to `reach`.
+
+    The triangles carry samples (facet_samples) held in a KD-tree; the triangles of a
+    point's nearest samples are candidates and the exact closest point on each is
+    computed. A triangle none of whose samples is among the k nearest cannot be nearer
+    than sqrt(D^2 - slack^2), D the distance of the k-th sample: if its closest point q
+    to the query point p lies inside it, p - q is perpendicular to the triangle and a
+    sample within 0.71 spacing of q is within sqrt(r^2 + (0.71 spacing)^2) of p; if q
+    lies on an edge, p - q is perpendicular to that edge and an edge sample is within
+    half a spacing of q along it; a corner is itself a sample. When that bound is not
+    below the result, the result is exact; otherwise more samples are taken. (The bound
+    D - slack, which holds for any sample layout, needed hundreds of samples for points
+    a few millimetres from a fillet.) Beyond `reach` values are only known to be at
+    least `reach` (callers clip there)."""
+
+    def __init__(self, triangles: np.ndarray, spacing: float, reach: float):
+        self.tri = np.asarray(triangles, dtype=np.float64)
+        samples, self.sample_face = facet_samples(self.tri, spacing)
+        self.tree = cKDTree(samples)
+        self.count = len(samples)
+        self.slack = SLACK_SPACINGS * spacing
+        self.reach = reach
+
+    def near(self, points: np.ndarray) -> np.ndarray:
+        distance, _ = self.tree.query(points, k=1, distance_upper_bound=np.hypot(self.reach, self.slack),
+                                      workers=kd_workers())
+        return np.isfinite(distance)
+
+    def __call__(self, points: np.ndarray, k: int = FIRST_K) -> np.ndarray:
+        k = min(k, self.count)
+        distance, nearest = self.tree.query(points, k=k, workers=kd_workers())
+        distance = distance.reshape(len(points), k)
+        result = self._best(points, self.sample_face[nearest.reshape(len(points), k)])
+        unsure = distance[:, -1] ** 2 - self.slack ** 2 < np.minimum(result, self.reach) ** 2
+        if unsure.any() and k < self.count:
+            if k < MAX_K:
+                result[unsure] = self(points[unsure], 4 * k)
+            else:
+                result[unsure] = self._all_within(points[unsure], np.minimum(result[unsure], self.reach))
+        return result
+
+    def _best(self, points: np.ndarray, candidates: np.ndarray) -> np.ndarray:
+        """Distance to the nearest of each row's candidate triangles (each once)."""
+        candidates = np.sort(candidates, axis=1)
+        fresh = np.ones(candidates.shape, dtype=bool)
+        fresh[:, 1:] = candidates[:, 1:] != candidates[:, :-1]
+        row, column = np.nonzero(fresh)
+        face = candidates[row, column]
+        closest, _ = closest_point_on_triangle(points[row], self.tri[face])
+        offset = points[row] - closest
+        values = np.full(candidates.shape, np.inf)
+        values[row, column] = np.sqrt(np.einsum("ij,ij->i", offset, offset))
+        return values.min(axis=1)
+
+    def _all_within(self, points: np.ndarray, bound: np.ndarray) -> np.ndarray:
+        """Exact distance by every triangle with a sample within reach of the bound (slow
+        path, for points with more than MAX_K samples in reach)."""
+        out = bound.copy()
+        for i, (p, r) in enumerate(zip(points, bound)):
+            near = self.tree.query_ball_point(p, np.hypot(r, self.slack))
+            if len(near):
+                faces = np.unique(self.sample_face[near])
+                closest, _ = closest_point_on_triangle(np.broadcast_to(p, (len(faces), 3)), self.tri[faces])
+                out[i] = min(r, float(np.linalg.norm(p - closest, axis=1).min()))
+        return out
+
+
+class KeptEdges:
+    """Distance to the kept edges: sharp edges as lines (edge_distance) and curved edges
+    (fillets, rounds, hole walls) as the surface they form (FacetDistance). One evaluator
+    for the voxel grid and the exact field (smoothing), so both draw the same members.
+
+    A curved edge used to be the band of lines between its facets: the distance to the
+    nearest line creases between neighbouring lines, and the one-voxel blend that rounded
+    the creases lowered the distance along the whole curve, so the strip came out about
+    0.15 mm wider than set, with features near one voxel between the lines. The distance
+    to the facets is zero on the whole fillet, measures along the face beside it exactly,
+    and has nothing between lines to round. The member is built from it as for a sharp
+    edge (member_lateral, member_field), with the fillet in place of the edge line."""
+
+    def __init__(self, segments: np.ndarray, triangles: np.ndarray, h: float, reach: float):
+        self.h, self.reach = h, reach
+        self.segments = np.asarray(segments, dtype=np.float64).reshape(-1, 2, 3)
+        self.triangles = np.asarray(triangles, dtype=np.float64).reshape(-1, 3, 3)
+        self.sharp = edge_distance(self.segments, h, reach) if len(self.segments) else None
+        self.curved = FacetDistance(self.triangles, FACET_SPACING_VOXELS * h, reach) \
+            if len(self.triangles) else None
+
+    def __call__(self, points: np.ndarray):
+        """(distance to the sharp edges, distance to the curved edges' facets), clipped
+        at `reach`; None for a kind of edge that is not kept. In parallel chunks when
+        called from outside a parallel step (the grid)."""
+        out = [None if part is None else np.full(len(points), self.reach)
+               for part in (self.sharp, self.curved)]
+
+        def work(start: int, stop: int) -> None:
+            block = points[start:stop]
+            for part, value in zip((self.sharp, self.curved), out):
+                if part is not None:
+                    close = part.near(block)
+                    if close.any():
+                        value[start + np.flatnonzero(close)] = np.minimum(part(block[close]), self.reach)
+
+        run_chunks(work, len(points), CHUNK)
+        return out[0], out[1]
+
+
+def kept_lateral(d: np.ndarray, to_edges, width: float, depth, nominal_depth, rounding,
+                 h: float) -> np.ndarray:
+    """Sideways extent of the kept-edge members as walls of a patterned skin
+    (member_lateral), from KeptEdges' distances. `depth` is the skin's depth there,
+    `nominal_depth` the same without the extra depth that closes thin walls (thin_core).
+    Along a curved edge the band on the other face reaches `nominal_depth` along the
+    face: with the extra depth (up to 2.3 mm on Matic's part) its end reached into thin
+    walls as loose specks of a few voxels. Sharp and curved members meet with a one-voxel
+    blend (at the end of a fillet), as the pieces of a polyline do."""
+    sharp, curved = to_edges
+    parts = []
+    if sharp is not None:
+        parts.append(member_lateral(d, sharp, width, depth, rounding))
+    if curved is not None:
+        parts.append(member_lateral(d, curved, width, nominal_depth, rounding))
+    return parts[0] if len(parts) == 1 else smooth_min(parts[0], parts[1], KEEP_BLEND_VOXELS * h)
+
+
+def kept_member(d: np.ndarray, to_edges, width: float, depth: float, rounding: float,
+                h: float) -> np.ndarray:
+    """Field of the kept-edge members for skins that do not draw them (styles None and
+    Solid, member_field), from KeptEdges' distances."""
+    sharp, curved = to_edges
+    parts = []
+    if sharp is not None:
+        parts.append(member_field(d, sharp, width, depth, rounding))
+    if curved is not None:
+        parts.append(member_field(d, curved, width, depth, rounding))
+    return parts[0] if len(parts) == 1 else smooth_min(parts[0], parts[1], KEEP_BLEND_VOXELS * h)
+
+
+def within_reach(to_edges, reach: float) -> np.ndarray:
+    """Points nearer than `reach` to a kept edge, sharp or curved."""
+    close = None
+    for value in to_edges:
+        if value is not None:
+            close = value < reach if close is None else close | (value < reach)
+    return close
+
+
+def select(to_edges, index):
+    """KeptEdges' distances at `index` (float64)."""
+    return tuple(None if value is None else np.asarray(value[index], np.float64) for value in to_edges)
 
 
 def edge_distance(segments: np.ndarray, h: float, reach: float) -> StrutEvaluator:
-    """Distance to the kept edges (pieces of polylines, and for a fillet a band of
-    parallel lines), for the grid and the exact field alike.
+    """Distance to sharp kept edges (pieces of polylines), for the grid and the exact
+    field alike.
 
-    The plain distance to the nearest piece creases wherever the nearest piece changes:
-    between the parallel lines of a fillet's band and on the inside of every bend. A
-    blend of one voxel rounds those creases (without it, Matic's part had 2,150 points
-    more than 0.1 mm off its exact shape instead of 1,815). But a smooth minimum of two
-    pieces that continue each other in a straight line lowers the distance at their
-    joint only: on a straight edge in 2 or 5 mm pieces it put a bump of 0.09-0.125 mm
-    on the strip at every joint, and with 0.5 mm pieces it widened the whole strip by
-    0.17-0.2 mm. So straight runs are first joined into one piece (merge_collinear);
-    only pieces that meet at an angle are blended. Along a curved edge the blend still
-    lowers the distance everywhere: the strip there is 0.13-0.17 mm wider than set."""
+    The plain distance to the nearest piece creases on the inside of every bend; a blend
+    of one voxel rounds those creases. But a smooth minimum of two pieces that continue
+    each other in a straight line lowers the distance at their joint only: on a straight
+    edge in 2 or 5 mm pieces it put a bump of 0.09-0.125 mm on the strip at every joint,
+    and with 0.5 mm pieces it widened the whole strip by 0.17-0.2 mm. So straight runs
+    are first joined into one piece (merge_collinear); only pieces that meet at an angle
+    are blended. (Curved edges are drawn from their facets, see KeptEdges.)"""
     segments = merge_collinear(segments)
     return make_evaluator(segments, np.zeros(len(segments)), KEEP_BLEND_VOXELS * h, h, margin=reach)
 

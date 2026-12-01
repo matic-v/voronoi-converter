@@ -121,8 +121,9 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   and small holes up to 8 mm radius) as bands of lines along them. Click an edge to keep it (it
   turns orange), click again to release it; Select all / Clear are in the Keep group. A kept edge
   is drawn by the lattice: a rib (style B), a strut (style None) or a hole-free strip of shell
-  (style A) runs along it, Edge strut width wide (default 2 mm; along curved edges about
-  0.15 mm wider), and the cells end on it.
+  (style A) runs along it, Edge strut width wide (default 2 mm), and the cells end on it.
+  Along a curved edge the strip is the fillet (or round, or hole wall) itself plus half the
+  width on each side, built from the model's own facets.
   Nothing deeper inside the part is filled. With styles C and Solid the edge is already part of
   the closed shell. Kept edges are saved in the settings file; they belong to one model, so
   loading another model clears them.

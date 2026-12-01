@@ -12,8 +12,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from .body_field import BodyField
-from .edge_members import (blend_used, edge_rounding_range, member_depth, member_field, member_in_skin,
-                           member_reach, rounding_near_edges)
+from .edge_members import (KeptEdges, blend_used, edge_rounding_range, kept_member, member_depth, member_in_skin,
+                           member_reach, rounding_near_edges, select, within_reach)
 from .grading import Grading
 from .settings import Settings
 from .strut_field import StrutEvaluator, smooth_max, smooth_min
@@ -35,7 +35,7 @@ class ExactField:
     strut_margin: float
     base_top: float | None  # Z of the top of the solid base
     exact_depth: float = 0.0  # use the exact distance to the input down to this depth
-    keep: StrutEvaluator | None = None  # distance to the kept edges
+    keep: KeptEdges | None = None  # distance to the kept edges
     keep_rounding: float = 0.0
     extra: np.ndarray | None = None  # extra skin depth in thin walls (thin_core)
     gaps: np.ndarray | None = None  # narrow gaps to fill (gap_fill)
@@ -93,15 +93,12 @@ class ExactField:
                         if in_skin:
                             from .generate import with_kept_edges
                             reach = member_reach(s, h, edge_rounding_range(s, h)[1])
-                            # Only points near a kept edge need the (slow) distance.
-                            to_edge = np.full(len(p), reach)
-                            close = self.keep.near(p)
-                            if close.any():
-                                to_edge[close] = np.minimum(self.keep(p[close]), reach)
-                            band_rounding = rounding_near_edges(to_edge, s, h)
-                            wall[band] = with_kept_edges(wall[band], inner[band], to_edge, s,
+                            to_edges = self.keep(p)
+                            band_rounding = rounding_near_edges(to_edges, s, h)
+                            wall[band] = with_kept_edges(wall[band], inner[band], to_edges, s,
                                                          skin_depth[band] if np.ndim(skin_depth) else skin_depth,
-                                                         reach, band_rounding, blend)
+                                                         depth[band] if np.ndim(depth) else depth,
+                                                         reach, band_rounding, blend, h)
                     if surface == "embossed":
                         wall[band] = smooth_min(wall[band], d[band] + s.emboss_depth, band_rounding)
                     skin = shell.copy()
@@ -136,13 +133,13 @@ class ExactField:
         if self.keep is not None and not member_in_skin(surface):
             depth_e = member_depth(s)
             reach = member_reach(s, h, edge_rounding_range(s, h)[1])  # as in generate
-            close = (d > -(depth_e + 2 * h + self.keep_rounding + blend)) & (d < 2 * h)
-            to_edge = np.full(len(points), reach)
-            to_edge[close] = np.minimum(self.keep(points[close]), reach)
-            close &= to_edge < reach
-            if close.any():
-                members = member_field(d[close], to_edge[close], s.keep_width, depth_e,
-                                       self.keep_rounding)
+            close = np.flatnonzero((d > -(depth_e + 2 * h + self.keep_rounding + blend)) & (d < 2 * h))
+            to_edges = self.keep(points[close])
+            near = within_reach(to_edges, reach)
+            close = close[near]
+            if len(close):
+                members = kept_member(d[close], select(to_edges, near), s.keep_width, depth_e,
+                                      self.keep_rounding, h)
                 solid[close] = smooth_min(solid[close], members, blend)
 
         if self.base_top is not None:

@@ -109,6 +109,85 @@ def test_kept_fillet_is_solid() -> None:
     assert result.info()["volume_mm3"] > plain.info()["volume_mm3"]
 
 
+def test_curved_edges_are_drawn_from_their_facets() -> None:
+    """A curved edge's member is built from the triangles that form it: the 12 facets of
+    each arc (24 triangles), all on the arc, and none of them in the sharp edges."""
+    edges = load(test_models.filleted_bracket()).edges
+    mesh = load(test_models.filleted_bracket())
+    for curved, (cx, cz, r) in zip(_round_and_fillet(mesh), ((8.0, 8.0, 8.0), (13.0, 13.0, 5.0))):
+        faces = edges.curved_faces_of([curved])
+        assert len(faces) == 24
+        corners = mesh.vertices[mesh.faces[faces]].reshape(-1, 3)
+        np.testing.assert_allclose(np.hypot(corners[:, 0] - (cx - 30.0), corners[:, 2] - cz), r, atol=1e-4)
+    assert len(edges.sharp_segments_of(range(edges.count))) == (edges.edge_of_segment < 12).sum()
+    assert len(edges.curved_faces_of(range(12))) == 0  # sharp edges have no facets
+
+
+def _round_and_fillet(mesh: LoadedMesh) -> tuple[int, int]:
+    """Ids of the filleted bracket's outer 8 mm round and inner 5 mm fillet."""
+    edges = mesh.edges
+    ids = {}
+    for curved in range(edges.sharp_count, edges.count):
+        corner = mesh.vertices[mesh.faces[edges.curved_faces_of([curved])]].reshape(-1, 3)
+        ids["round" if np.allclose(np.hypot(corner[:, 0] + 22.0, corner[:, 2] - 8.0), 8.0, atol=1e-4)
+            else "fillet"] = curved
+    return ids["round"], ids["fillet"]
+
+
+def _strip_edge(field, z: float, y: np.ndarray, start: float, stop: float) -> np.ndarray:
+    """Where the material along lines at height `z` (profile x from `start` towards
+    `stop`, at each y) first ends, found by bisection; NaN where it does not end there
+    or the line runs into a cell wall right after (the strip must border an opening)."""
+    x = np.linspace(start, stop, 241)
+    points = np.stack(np.broadcast_arrays(x[None, :] - 30.0, y[:, None], z), axis=-1)
+    inside = field(points.reshape(-1, 3)).reshape(points.shape[:2]) < 0
+    out = np.full(len(y), np.nan)
+    for row in range(len(y)):
+        leave = np.flatnonzero(inside[row, :-1] & ~inside[row, 1:])
+        if len(leave) == 0 or not inside[row, :leave[0] + 1].all() or inside[row, leave[0] + 1:leave[0] + 25].any():
+            continue
+        lo, hi = x[leave[0]], x[leave[0] + 1]
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if field(np.array([[mid - 30.0, y[row], z]]))[0] < 0 else (lo, mid)
+        out[row] = 0.5 * (lo + hi)
+    return out
+
+
+def test_strip_along_a_curved_edge_is_as_wide_as_set() -> None:
+    """Along a kept round the strip is the round itself plus half the edge strut width on
+    each side, on the faces beside it, with no widening (the band of lines it used to be
+    built from, joined with a one-voxel blend, made it 0.13-0.17 mm wider). Measured on
+    the exact field just under the bottom face, beside the 8 mm round of the filleted
+    bracket (its border is at profile x = 8); the grid agrees with it
+    (test_grid_and_exact_field_agree_along_curved_edges)."""
+    mesh = load(test_models.filleted_bracket())
+    round_id, _ = _round_and_fillet(mesh)
+    settings = Settings(surface_style="perforated", interior_style="hollow", shell_thickness=2.0,
+                        keep_width=4.0, keep_edges=[round_id], edge_rounding=0.0, blend_radius=0.0,
+                        hole_size=90.0, surface_cell_size=25.0)
+    result, field = exact_field_of(mesh, settings)
+    assert result.valid
+    y = np.linspace(-12.0, 12.0, 49)  # away from the end faces
+    edge = _strip_edge(field, 1.0, y, 8.5, 20.0)  # 1 mm deep, in the 2 mm shell
+    # Where a cell wall meets the strip the material goes on; elsewhere it ends at the strip.
+    found = edge[np.abs(edge - 10.0) < 0.5]
+    assert len(found) >= 15
+    np.testing.assert_allclose(found, 8.0 + 0.5 * settings.keep_width, atol=0.03)
+
+
+def test_kept_curved_edges_do_not_depend_on_the_number_of_threads(monkeypatch) -> None:
+    from voronoi_engine.export import to_binary_stl
+    mesh = load(test_models.filleted_bracket())
+    settings = Settings(surface_style="rib_lattice", keep_edges=list(range(14)), smoothness="smooth")
+    files = []
+    for threads in ("1", "4"):
+        monkeypatch.setenv("VORONOI_THREADS", threads)
+        result = generate(mesh, settings, "final")
+        files.append(to_binary_stl(result.vertices, result.faces))
+    assert files[0] == files[1]
+
+
 def test_edge_numbers_are_stable_for_the_same_file() -> None:
     first = load(test_models.bracket()).edges
     again = load(test_models.bracket()).edges

@@ -251,6 +251,51 @@ def test_a_gently_curved_chain_is_not_merged_into_its_chord() -> None:
     assert len(both) == len(pieces) + 1
 
 
+# --- kept edges: distance to a fillet's facets ------------------------------------------------
+
+def test_facet_distance_is_exact() -> None:
+    """The distance to a curved edge's facets is the exact distance to the triangles
+    (brute force over all of them), up to the reach, also far from them and for long thin
+    facets like a fillet's."""
+    from voronoi_engine.edge_members import FacetDistance, facet_samples
+    from voronoi_engine.surface import closest_point_on_triangle
+    mesh = test_models.filleted_bracket()
+    tri = np.asarray(mesh.vertices)[np.asarray(mesh.faces)]
+    centre = tri.mean(axis=1)
+    arcs = tri[np.abs(np.hypot(centre[:, 0] + 22.0, centre[:, 2] - 8.0) - 8.0) < 0.2]
+    rng = np.random.default_rng(5)
+    for triangles in (arcs, rng.normal(size=(300, 3, 3)) * rng.uniform(0.05, 8.0, size=(300, 1, 3))):
+        lo, hi = triangles.reshape(-1, 3).min(axis=0) - 6.0, triangles.reshape(-1, 3).max(axis=0) + 6.0
+        points = rng.uniform(lo, hi, size=(4000, 3))
+        reach = 5.0
+        distance = FacetDistance(triangles, 0.4, reach)
+        near = distance.near(points)
+        found = distance(points[near])
+        brute = np.full(near.sum(), np.inf)
+        for t in triangles:
+            q, _ = closest_point_on_triangle(points[near], np.broadcast_to(t, (near.sum(), 3, 3)))
+            brute = np.minimum(brute, np.linalg.norm(points[near] - q, axis=1))
+        assert np.abs(np.minimum(found, reach) - np.minimum(brute, reach)).max() < 1e-9
+        # Points not "near" are beyond the reach.
+        far = points[~near][:300]
+        nearest = np.full(len(far), np.inf)
+        for t in triangles:
+            q, _ = closest_point_on_triangle(far, np.broadcast_to(t, (len(far), 3, 3)))
+            nearest = np.minimum(nearest, np.linalg.norm(far - q, axis=1))
+        assert (nearest >= reach).all()
+    # Every point of a triangle is within 0.71 spacing of one of its own samples, which the
+    # proof that the nearest triangle is among the candidates relies on (SLACK_SPACINGS).
+    triangles = rng.normal(size=(200, 3, 3)) * rng.uniform(0.05, 10.0, size=(200, 1, 3))
+    samples, owner = facet_samples(triangles, 0.4)
+    u = rng.uniform(size=(200, 300, 2))
+    u = np.where(u.sum(axis=2, keepdims=True) > 1, 1 - u, u)
+    inside = triangles[:, None, 0] + u[..., :1] * (triangles[:, None, 1] - triangles[:, None, 0]) \
+        + u[..., 1:] * (triangles[:, None, 2] - triangles[:, None, 0])
+    worst = max(np.linalg.norm(inside[i][:, None] - samples[owner == i][None], axis=2).min(axis=1).max()
+                for i in range(len(triangles)))
+    assert worst < 0.72 * 0.4
+
+
 # --- strut_field ------------------------------------------------------------------------------
 
 def test_nodes_near_beams_match_a_full_distance_transform() -> None:
