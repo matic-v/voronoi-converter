@@ -102,6 +102,9 @@ For every feature or fix:
 3. If VERDICT is NEEDS_WORK, send the issues back to the engineer and repeat.
 4. Stop after 3 rounds max; if still failing, stop and summarize for me.
 
+If the reviewer returns NEEDS_WORK on the same issue twice, stop iterating
+and consult the creative-solver before the next attempt.
+
 ## Repository rules
 
 - Work on a feature branch and commit there; merge to `main` only when the user approves.
