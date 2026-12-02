@@ -91,7 +91,8 @@ problem of the shape from a problem of the meshing (see `DECISIONS.md` 159–162
 ## Project agents
 
 `.claude/agents/` holds `architect` (plans, read-only), `engineer` (implements, tests,
-documents, commits) and `reviewer` (reviews diffs against the invariants, read-only).
+documents, commits), `reviewer` (reviews diffs against the invariants, read-only) and
+`creative-solver` (alternative approaches when a fix has failed more than once, read-only).
 
 ## Workflow
 
