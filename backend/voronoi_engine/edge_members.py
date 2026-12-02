@@ -20,7 +20,14 @@ import numpy as np
 from .strut_field import StrutEvaluator, make_evaluator, smooth_max, smooth_min
 
 
-KEEP_BLEND_VOXELS = 1.0  # blend between the pieces of the kept edges (voxels)
+import os
+
+# EXPERIMENT (DECISIONS 172): how the exact field gets the kept-edge strip.
+#   ""   : per point, the exact distance to the kept edges (as before);
+#   "E1" : the grid's distance to the kept edges, interpolated;
+#   "E2" : the grid's member field (member_lateral / member_field at the nodes), interpolated.
+KEEP_GRID_MODE = os.environ.get("VORONOI_KEEP_GRID", "")
+KEEP_BLEND_VOXELS = float(os.environ.get("VORONOI_KEEP_BLEND", "1.0"))  # blend between the pieces of the kept edges (voxels)
 COLLINEAR_MM = 1e-4  # a piece this close to its neighbour's line continues it straight
 
 
@@ -111,7 +118,7 @@ def merge_collinear(segments: np.ndarray, tolerance: float = COLLINEAR_MM) -> np
 
 
 def member_field(d: np.ndarray, to_edge: np.ndarray, width: float, depth: float,
-                 rounding: float) -> np.ndarray:
+                 rounding: float, along: np.ndarray | None = None) -> np.ndarray:
     """Field of the edge members (negative inside).
 
     `d` is the signed distance to the input surface (negative inside) and `to_edge` the
@@ -122,7 +129,8 @@ def member_field(d: np.ndarray, to_edge: np.ndarray, width: float, depth: float,
     width deep and at most `depth` along. Rib edges are rounded with `rounding`.
     """
     below = np.clip(-d, 0.0, None)
-    along = np.sqrt(np.clip(to_edge**2 - below**2, 0.0, None))
+    if along is None:  # EXPERIMENT 172 (E4): `along` may come interpolated from the grid
+        along = edge_along(d, to_edge)
     half = 0.5 * width
     on_this_face = smooth_max(below - depth, along - half, rounding)
     on_other_face = smooth_max(below - half, along - depth, rounding)
@@ -130,14 +138,15 @@ def member_field(d: np.ndarray, to_edge: np.ndarray, width: float, depth: float,
 
 
 def member_lateral(d: np.ndarray, to_edge: np.ndarray, width: float, depth,
-                   rounding: float) -> np.ndarray:
+                   rounding: float, along: np.ndarray | None = None) -> np.ndarray:
     """The member as part of a patterned skin (A, B, C): only its sideways extent, as a
     wall of the pattern. The skin's own inner face limits it on the edge's nearest face,
     so the member and the skin share one inner face instead of two coincident ones
     (which the voxel grid turns into shards). The band on the other face is still limited
     by `depth`, measured along this face, as in member_field."""
     below = np.clip(-d, 0.0, None)
-    along = np.sqrt(np.clip(to_edge**2 - below**2, 0.0, None))
+    if along is None:  # EXPERIMENT 172 (E4): `along` may come interpolated from the grid
+        along = edge_along(d, to_edge)
     half = 0.5 * width
     on_this_face = along - half
     on_other_face = smooth_max(below - half, along - depth, rounding)
@@ -192,3 +201,84 @@ def member_depth(settings) -> float:
 def member_reach(settings, h: float, rounding: float) -> float:
     """How far from a kept edge a point can be and still be affected (incl. blending)."""
     return 0.5 * settings.keep_width + member_depth(settings) + 2 * h + rounding + blend_used(settings, h)
+
+
+def edge_along(d: np.ndarray, to_edge: np.ndarray) -> np.ndarray:
+    """Distance from the kept edge measured in its nearest face (see member_field)."""
+    below = np.clip(-d, 0.0, None)
+    return np.sqrt(np.clip(to_edge**2 - below**2, 0.0, None))
+
+
+def stored_along(to_edges, d, sdf, deepest, h, reach):
+    """E4: `along` at the nodes (from the grid's `d`, which is the blurred inner for
+    patterned skins and the distance for the other styles), KEEP_FAR elsewhere."""
+    nodes = _member_nodes(to_edges, sdf, deepest, h, reach)
+    out = np.full(to_edges.shape, np.float32(KEEP_FAR), dtype=np.float32)
+    out[nodes] = edge_along(d[nodes].astype(np.float64), np.minimum(to_edges[nodes], reach).astype(np.float64))
+    return out
+
+
+def sample_grid(values: np.ndarray, grid, points: np.ndarray) -> np.ndarray:
+    """Trilinear interpolation of a grid field at world points (as BodyField.sample_inner)."""
+    from scipy import ndimage
+    return ndimage.map_coordinates(values, grid.to_index(points).T, order=1, mode="nearest")
+
+
+def extend_to_edges(to_edges: np.ndarray, sdf: np.ndarray, grid, evaluator: StrutEvaluator,
+                    reach: float) -> None:
+    """Fill in the distance to the kept edges at the nodes just outside the body (sdf from
+    one to three voxels), which strut_field leaves at `reach`: the exact field
+    interpolates the stored grid at the surface, whose cells have corners up to
+    sqrt(3) voxels outside. In place; the grid's own construction is already done."""
+    from .parallel import run_chunks
+    h = grid.h
+    nodes = np.flatnonzero((sdf >= h) & (sdf < 3 * h))
+    if len(nodes) == 0:
+        return
+    values = np.full(len(nodes), np.float32(reach), dtype=np.float32)
+
+    def work(start: int, stop: int) -> None:
+        p = grid.points(np.unravel_index(nodes[start:stop], grid.shape))
+        close = evaluator.near(p)
+        out = np.full(len(p), reach)
+        if close.any():
+            out[close] = np.minimum(evaluator(p[close]), reach)
+        values[start:stop] = out
+
+    run_chunks(work, len(nodes), 20_000)
+    to_edges.reshape(-1)[nodes] = values
+
+
+KEEP_FAR = 1e3  # stored member value where no kept edge is near (mm, far outside)
+
+
+def _member_nodes(to_edges: np.ndarray, sdf: np.ndarray, deepest: float, h: float, reach: float):
+    """Nodes where the stored member field is needed: near a kept edge (one node of
+    dilation, so every cell the exact field interpolates in has all its corners), from
+    `deepest` below the surface to three voxels outside."""
+    from scipy import ndimage
+    close = ndimage.binary_dilation(to_edges < reach, iterations=1)
+    close &= (sdf > -(deepest + h)) & (sdf < 3 * h)
+    return np.nonzero(close)
+
+
+def stored_lateral(to_edges, inner, sdf, depth, settings, reach, rounding, deepest, h):
+    """E2, patterned skins: member_lateral at the nodes (the grid's own values), KEEP_FAR
+    elsewhere. `depth` is a number or a grid-shaped (broadcastable) array."""
+    nodes = _member_nodes(to_edges, sdf, deepest, h, reach)
+    out = np.full(to_edges.shape, np.float32(KEEP_FAR), dtype=np.float32)
+    depth_n = np.broadcast_to(depth, to_edges.shape)[nodes] if np.ndim(depth) else depth
+    out[nodes] = member_lateral(inner[nodes].astype(np.float64),
+                                np.minimum(to_edges[nodes], reach).astype(np.float64),
+                                settings.keep_width, depth_n, rounding)
+    return out
+
+
+def stored_members(to_edges, sdf, settings, reach, rounding, deepest, h):
+    """E2, other styles: member_field at the nodes, KEEP_FAR elsewhere."""
+    nodes = _member_nodes(to_edges, sdf, deepest, h, reach)
+    out = np.full(to_edges.shape, np.float32(KEEP_FAR), dtype=np.float32)
+    out[nodes] = member_field(sdf[nodes].astype(np.float64),
+                              np.minimum(to_edges[nodes], reach).astype(np.float64),
+                              settings.keep_width, member_depth(settings), rounding)
+    return out

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .body_field import BodyField
-from .edge_members import (blend_used, edge_rounding_range, member_depth, member_field, member_in_skin,
+from .edge_members import (KEEP_FAR, sample_grid, member_lateral, blend_used, edge_rounding_range, member_depth, member_field, member_in_skin,
                            member_reach, rounding_near_edges)
 from .grading import Grading
 from .settings import Settings
@@ -39,6 +39,8 @@ class ExactField:
     keep_rounding: float = 0.0
     extra: np.ndarray | None = None  # extra skin depth in thin walls (thin_core)
     gaps: np.ndarray | None = None  # narrow gaps to fill (gap_fill)
+    keep_grid: np.ndarray | None = None  # EXPERIMENT 172: kept-edge term stored on the grid
+    keep_grid_mode: str = ""  # "E1": distance to the kept edges, "E2": member field
 
     def __call__(self, points: np.ndarray) -> np.ndarray:
         s, body, h = self.settings, self.body, self.body.grid.h
@@ -93,15 +95,34 @@ class ExactField:
                         if in_skin:
                             from .generate import with_kept_edges
                             reach = member_reach(s, h, edge_rounding_range(s, h)[1])
-                            # Only points near a kept edge need the (slow) distance.
-                            to_edge = np.full(len(p), reach)
-                            close = self.keep.near(p)
-                            if close.any():
-                                to_edge[close] = np.minimum(self.keep(p[close]), reach)
-                            band_rounding = rounding_near_edges(to_edge, s, h)
-                            wall[band] = with_kept_edges(wall[band], inner[band], to_edge, s,
-                                                         skin_depth[band] if np.ndim(skin_depth) else skin_depth,
-                                                         reach, band_rounding, blend)
+                            if self.keep_grid_mode == "E4":
+                                band_rounding = rounding_near_edges(None, s, h)
+                                along = sample_grid(self.keep_grid, body.grid, p)
+                                close = along < reach
+                                if close.any():
+                                    sd = skin_depth[band][close] if np.ndim(skin_depth) else skin_depth
+                                    lateral = member_lateral(inner[band][close], None, s.keep_width, sd,
+                                                             band_rounding, along=along[close])
+                                    sub = wall[band]
+                                    sub[close] = smooth_min(sub[close], lateral, blend)
+                                    wall[band] = sub
+                            elif self.keep_grid_mode == "E2":
+                                band_rounding = rounding_near_edges(None, s, h)
+                                lateral = sample_grid(self.keep_grid, body.grid, p)
+                                wall[band] = smooth_min(wall[band], lateral, blend)
+                            else:
+                                if self.keep_grid_mode == "E1":
+                                    to_edge = np.minimum(sample_grid(self.keep_grid, body.grid, p), reach)
+                                else:
+                                    # Only points near a kept edge need the (slow) distance.
+                                    to_edge = np.full(len(p), reach)
+                                    close = self.keep.near(p)
+                                    if close.any():
+                                        to_edge[close] = np.minimum(self.keep(p[close]), reach)
+                                band_rounding = rounding_near_edges(to_edge, s, h)
+                                wall[band] = with_kept_edges(wall[band], inner[band], to_edge, s,
+                                                             skin_depth[band] if np.ndim(skin_depth) else skin_depth,
+                                                             reach, band_rounding, blend)
                     if surface == "embossed":
                         wall[band] = smooth_min(wall[band], d[band] + s.emboss_depth, band_rounding)
                     skin = shell.copy()
@@ -137,8 +158,27 @@ class ExactField:
             depth_e = member_depth(s)
             reach = member_reach(s, h, edge_rounding_range(s, h)[1])  # as in generate
             close = (d > -(depth_e + 2 * h + self.keep_rounding + blend)) & (d < 2 * h)
+            if self.keep_grid_mode == "E2":
+                members = np.full(len(points), KEEP_FAR)
+                members[close] = sample_grid(self.keep_grid, body.grid, points[close])
+                close &= members < KEEP_FAR
+                if close.any():
+                    solid[close] = smooth_min(solid[close], members[close], blend)
+                close[:] = False
+            if self.keep_grid_mode == "E4":
+                along = np.full(len(points), float(reach))
+                along[close] = sample_grid(self.keep_grid, body.grid, points[close])
+                close &= along < reach
+                if close.any():
+                    members = member_field(d[close], None, s.keep_width, depth_e, self.keep_rounding,
+                                           along=along[close])
+                    solid[close] = smooth_min(solid[close], members, blend)
+                close[:] = False
             to_edge = np.full(len(points), reach)
-            to_edge[close] = np.minimum(self.keep(points[close]), reach)
+            if self.keep_grid_mode == "E1":
+                to_edge[close] = np.minimum(sample_grid(self.keep_grid, body.grid, points[close]), reach)
+            elif close.any():
+                to_edge[close] = np.minimum(self.keep(points[close]), reach)
             close &= to_edge < reach
             if close.any():
                 members = member_field(d[close], to_edge[close], s.keep_width, depth_e,

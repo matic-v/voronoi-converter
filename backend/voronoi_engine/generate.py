@@ -26,6 +26,7 @@ from .cleanup import STRENGTHS, clean_up, unfold_fins
 from .repair import repair, validate, weld_as_exported
 from .edge_members import (blend_used, edge_distance, edge_rounding_range, member_depth, member_field, member_in_skin,
                            member_lateral, member_reach, rounding_near_edges)
+from . import edge_members
 from .exact_field import ExactField
 from .settings import SMOOTHING_LEVELS, Settings
 from .smoothing import MAX_TRIANGLES, allowed_levels, max_triangles, smooth
@@ -169,6 +170,28 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                                               thickness_scale, grading,
                                cell_range, job.sub(0.35, 0.42),
                                to_edges if member_in_skin(surface) else None, keep_reach, min_h)
+    # EXPERIMENT (DECISIONS 172): keep the kept-edge term computed on the grid for the
+    # exact field, which interpolates it (as BodyField.inner) instead of evaluating the
+    # distance to the kept edges per point.
+    keep_grid_mode = edge_members.KEEP_GRID_MODE if (
+        to_edges is not None and mode == "final" and SMOOTHING_LEVELS[settings.smoothness] > 0) else ""
+    keep_stored = None
+    if keep_grid_mode and member_in_skin(surface):
+        edge_members.extend_to_edges(to_edges, d, grid, keep_edges, keep_reach)
+        if keep_grid_mode == "E1":
+            keep_stored = to_edges
+        elif keep_grid_mode == "E4":
+            keep_stored = edge_members.stored_along(
+                to_edges, body.inner, d,
+                float(np.max(skin_depth if extra is None else skin_depth + extra)) + 2 * h
+                + edge_rounding_range(settings, min_h)[1], h, keep_reach)
+        else:
+            depth_all = skin_depth if extra is None else skin_depth + extra
+            keep_stored = edge_members.stored_lateral(
+                to_edges, body.inner, d, depth_all, settings, keep_reach,
+                edge_rounding_range(settings, min_h)[1],
+                float(np.max(depth_all)) + 2 * h + edge_rounding_range(settings, min_h)[1], h)
+            del depth_all
     if member_in_skin(surface):
         to_edges = None  # drawn by the skin; free the memory
 
@@ -274,6 +297,13 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
         members = member_field(d[nodes].astype(np.float64), to_edges[nodes].astype(np.float64),
                                settings.keep_width, depth_e, rounding)
         solid[nodes] = smooth_min(solid[nodes], members, blend)
+        del nodes, members
+        if keep_grid_mode:
+            edge_members.extend_to_edges(to_edges, d, grid, keep_edges, keep_reach)
+            deepest_e = depth_e + 2 * h + rounding + blend
+            keep_stored = to_edges if keep_grid_mode == "E1" else (
+                edge_members.stored_along(to_edges, d, d, deepest_e, h, keep_reach) if keep_grid_mode == "E4"
+                else edge_members.stored_members(to_edges, d, settings, keep_reach, rounding, deepest_e, h))
     del to_edges
 
     if settings.solid_base_thickness > 0:
@@ -318,10 +348,12 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
             lo[2] + settings.solid_base_thickness if settings.solid_base_thickness > 0 else None,
             exact_depth=(nominal * thickest + 2 * h + rounding_wide + FILL_VOXELS * h)
             if surface != "none" else 0.0,
-            keep=keep_edges, keep_rounding=rounding, extra=extra, gaps=gaps)
+            keep=keep_edges, keep_rounding=rounding, extra=extra, gaps=gaps,
+            keep_grid=keep_stored, keep_grid_mode=keep_grid_mode)
         vertices, faces = smooth(vertices, faces, exact, levels, h, job.sub(0.85, 0.95))
         # Whatever the projection did, nothing may end outside the original envelope.
         vertices, faces = fit_to_envelope(vertices, faces, body, passes=0)
+    keep_stored = None
     body.release_inner()  # nothing samples it from here on
     if mode == "final" and settings.cleanup != "off":
         vertices, faces = _clean_up(vertices, faces, body, settings.cleanup,
