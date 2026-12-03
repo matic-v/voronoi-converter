@@ -200,7 +200,8 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
             def depth_at(points: np.ndarray) -> np.ndarray:
                 return nominal * grading.thickness_scale(points)
 
-            edges, attached = attach_edges_to_skin(edges, body, pattern, depth_at)
+            edges, attached = attach_edges_to_skin(edges, body, pattern, depth_at,
+                                                   strut_radius=radius * thickest)
             if len(edges) == 0:  # every strut lay in or beyond the skin
                 warnings.append(_NO_STRUTS_LEFT)
             elif attached == 0:

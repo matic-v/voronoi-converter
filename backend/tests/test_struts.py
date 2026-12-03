@@ -147,6 +147,51 @@ def test_blend_only_adds_material_and_is_bounded() -> None:
     assert (sharp[near] - blended[near]).max() < 1.0  # ...by less than the blend radius
 
 
+def test_joint_of_two_struts_is_filleted_as_before() -> None:
+    """The soft maximum over the beams' pulls (decision: joints of many beams) is exactly
+    the two-beam smooth minimum where only two beams meet."""
+    segments = np.array([[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [12.0, 14.0, 3.0]]])
+    radius = np.full(2, 2.5)
+    points = np.random.default_rng(3).uniform(-6, 14, size=(20000, 3))
+    soft = StrutEvaluator(segments, radius, 1.666, 4.2, 0.833)(points)
+    folded = StrutEvaluator(segments, radius, 1.666, 4.2, 0.833, fold="sum")(points)
+    one, two = [segment_distance(points, np.broadcast_to(a, points.shape),
+                                 np.broadcast_to(b, points.shape))[0] - 2.5 for a, b in segments]
+    pair = smooth_min(one, two, 1.666)
+    near = pair < 2.0
+    np.testing.assert_allclose(soft[near], pair[near], atol=1e-12)
+    np.testing.assert_allclose(folded[near], pair[near], atol=1e-12)
+
+
+@pytest.mark.parametrize("beams", [4, 6])
+def test_node_of_many_struts_is_not_a_ball(beams: int) -> None:
+    """Around a node every beam's round end gives the same value. Folding the smooth
+    minimum over them made the node a ball 0.48 (4 beams) or 0.60 (6 beams) blend radii
+    larger than the strut; with the soft maximum it is (beams - 1)^(1/4) x 0.25."""
+    rng = np.random.default_rng(beams)
+    ends = rng.normal(size=(beams, 3))
+    ends[:, 2] = np.abs(ends[:, 2]) + 0.5  # all beams leave upwards
+    ends = 15.0 * ends / np.linalg.norm(ends, axis=1)[:, None]
+    segments = np.stack([np.zeros((beams, 3)), ends], axis=1)
+    radius, k = np.full(beams, 2.5), 1.666
+
+    def node_radius(fold: str) -> float:  # straight down, away from every beam
+        evaluate = StrutEvaluator(segments, radius, k, 4.2, 0.833, fold=fold)
+        t = np.linspace(2.0, 5.0, 3001)
+        inside = evaluate(np.stack([np.zeros_like(t), np.zeros_like(t), -t], axis=1)) < 0
+        return float(t[inside].max())
+
+    swell = node_radius("softmax") - 2.5
+    assert swell == pytest.approx(0.25 * k * (beams - 1) ** 0.25, abs=0.005)
+    assert node_radius("sum") - 2.5 > {4: 0.47, 6: 0.59}[beams] * k  # what it was
+
+
+def test_unknown_fold_is_refused() -> None:
+    segments = np.array([[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]])
+    with pytest.raises(ValueError, match="fold"):
+        StrutEvaluator(segments, np.ones(1), 1.0, 3.0, 0.5, fold="softmx")
+
+
 def test_smooth_min() -> None:
     a, b = np.array([0.0, 1.0, 5.0]), np.array([0.0, 1.5, 0.0])
     assert np.array_equal(smooth_min(a, b, 0.0), [0.0, 1.0, 0.0])

@@ -5,6 +5,16 @@ often arrive at a hole and end as a loose stub. Here every strut that reaches th
 skin is re-aimed: it keeps its inner end and its outer end is moved to the nearest
 cell wall of the surface pattern - the middle of a wall between two holes (A) or of
 a rib (B) - half-way into the skin.
+
+Several struts leave a node near the skin (a Voronoi node has four edges, and two or
+three of them often cross the skin close together). Re-aimed, they can land on the
+same wall point, or within a strut diameter of each other: two struts lying on top of
+each other along their whole length. The smooth union of the blend radius does not
+treat a copy as nothing: each copy lowers the field by up to a quarter of the blend
+radius, so such a pair is a fatter strut with a web or tent where it meets the skin.
+Of the re-aimed struts that share their inner end, only one per anchor spot is kept:
+the shortest (the most direct), and any other whose anchor lies within a strut
+diameter of an anchor already kept is dropped.
 """
 
 from __future__ import annotations
@@ -18,6 +28,9 @@ from .parallel import kd_workers
 ANCHOR_DEPTH = 0.6  # of the skin depth, measured from the surface
 BISECTION_STEPS = 10
 WALL_STEPS = 4
+# Re-aimed struts from one node whose anchors are closer than this many strut
+# diameters overlap along their whole length: one of them is kept.
+SAME_ANCHOR_DIAMETERS = 1.0
 
 
 def nearest_wall_points(points: np.ndarray, body: BodyField, pattern: SurfacePattern):
@@ -36,13 +49,39 @@ def nearest_wall_points(points: np.ndarray, body: BodyField, pattern: SurfacePat
     return on_surface, normal
 
 
+def drop_overlapping(inner: np.ndarray, anchor: np.ndarray, spacing: float) -> np.ndarray:
+    """Indices (ascending) of the re-aimed struts to keep: of those sharing an inner end,
+    the shortest first, then each one whose anchor is at least `spacing` from every
+    anchor kept so far. Ties go to the lower index, so the result is deterministic."""
+    if spacing <= 0 or len(inner) < 2:
+        return np.arange(len(inner))
+    _, node = np.unique(inner, axis=0, return_inverse=True)
+    length = np.linalg.norm(anchor - inner, axis=1)
+    order = np.lexsort((np.arange(len(inner)), length, node))  # by node, then length
+    keep = np.zeros(len(inner), dtype=bool)
+    start = 0
+    while start < len(order):
+        stop = start
+        while stop < len(order) and node[order[stop]] == node[order[start]]:
+            stop += 1
+        kept: list[int] = []
+        for i in order[start:stop].tolist():
+            if all(np.linalg.norm(anchor[i] - anchor[j]) >= spacing for j in kept):
+                kept.append(i)
+        keep[kept] = True
+        start = stop
+    return np.flatnonzero(keep)
+
+
 def attach_edges_to_skin(edges: np.ndarray, body: BodyField, pattern: SurfacePattern,
-                         skin_depth) -> tuple[np.ndarray, int]:
+                         skin_depth, strut_radius: float = 0.0) -> tuple[np.ndarray, int]:
     """Return (edges, number re-aimed).
 
     `skin_depth(points)` gives the skin depth at points. Struts wholly below the skin
     are kept; struts that cross into the skin are re-aimed at a wall; pieces that lie
     entirely in or beyond the skin are dropped (they have no inner end to hang on).
+    With `strut_radius` > 0, re-aimed struts from one node that would lie on top of
+    each other are kept once (`drop_overlapping`).
     """
     if len(edges) == 0:
         return edges, 0
@@ -74,5 +113,6 @@ def attach_edges_to_skin(edges: np.ndarray, body: BodyField, pattern: SurfacePat
     gap = np.linalg.norm(across, axis=1)
     to_wall = (distance[:, 1] ** 2 - distance[:, 0] ** 2) / (2.0 * gap)
     anchor = anchor + across * (to_wall / gap)[:, None]
-    attached = np.stack([inner, anchor], axis=1)
+    kept = drop_overlapping(inner, anchor, SAME_ANCHOR_DIAMETERS * 2.0 * strut_radius)
+    attached = np.stack([inner[kept], anchor[kept]], axis=1)
     return np.concatenate([edges[inner_only], attached]), len(attached)
