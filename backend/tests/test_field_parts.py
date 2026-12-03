@@ -106,6 +106,28 @@ def test_extra_depth_leaves_a_thick_plate_and_its_convex_edges_alone() -> None:
     assert extra is None or extra.max() == 0.0
 
 
+def test_extra_depth_does_not_spread_into_a_wall_whose_skins_already_meet() -> None:
+    # A plate 5 mm thick for x > 0 (a 1 mm gap between the 2 mm skins: closed) and 3 mm
+    # for x < 0 (the skins overlap). Spreading the closing depth over the step used to make
+    # the skin of the 3 mm part up to 3 mm deep, through to its other face: on Matic's part
+    # that filled the openings of the other side in blocks (torn patches).
+    profile = np.array([(-20.0, 0.0), (20.0, 0.0), (20.0, 5.0), (0.0, 5.0), (0.0, 3.0), (-20.0, 3.0)])
+    body, extra = extra_for(test_models._place(test_models._extrude_profile_xz(profile, 30.0)))
+    assert extra is not None
+    _, p = nodes_where(body, np.ones(body.grid.shape, dtype=bool))
+    e = extra.reshape(-1)
+    inside = body.sdf.reshape(-1) < 0
+    x0 = 0.0  # the step (the part is placed centred in x)
+    # Away from the plate's side faces (|y| < 10, x within 12 mm of the step): next to a
+    # side face the path runs along the plate and finds no far side.
+    middle = inside & (np.abs(p[:, 1]) < 10.0)
+    thick = middle & (p[:, 0] > x0 + 2.0) & (p[:, 0] < x0 + 12.0)
+    thin = middle & (p[:, 0] < x0 - 0.3) & (p[:, 0] > x0 - 12.0)
+    assert e[thick].max() > 0.5  # the 5 mm part is still closed
+    # In the 3 mm part, at most the depth a closed gap gets: half the wall plus a voxel.
+    assert e[thin].max() <= 1.5 + H - DEPTH + 1e-6
+
+
 # --- gap_fill.narrow_gaps ----------------------------------------------------------------
 
 def gap_grid(shift: float):

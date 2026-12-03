@@ -43,11 +43,51 @@ def extra_depth(body, depth, margin: float) -> np.ndarray | None:
     index = np.nonzero(near)
     if len(index[0]) == 0:
         return None
+    half = _half_thickness(body, index, depth_grid[index].astype(np.float64) + fill)
+    thin = np.isfinite(half)
+    gap = np.where(thin, half - depth_grid[index], 0.0)
+    # Half-width of the gap that is left: overlapping by a voxel (closed) up to CLOSE
+    # voxels, the full gap from OPEN voxels on, steeply in between so that the narrow tip
+    # of a closing gap covers as little of the part as possible.
+    close, open_ = CLOSE_VOXELS * h, OPEN_VOXELS * h
+    left = np.clip(-h + (gap - close) * (open_ + h) / (open_ - close), -h, gap)
+    extra = np.where(thin, np.clip(gap - left, 0.0, None), 0.0).astype(np.float32)
+    if not (extra > 0).any():
+        return None
+    out = np.zeros(d.shape, dtype=np.float32)
+    out[index] = extra
+    # A point a little closer to a side face than to the wall's faces looks along the wall
+    # and misses it, leaving a strip of gap along the wall's side; spreading the extra
+    # depth by SPREAD_VOXELS closes that strip. Thick parts have nothing to spread.
+    spread = ndimage.maximum_filter(out, size=2 * SPREAD_VOXELS + 1)
+    # The spread must not make the skin deeper than its own wall allows: a node whose ray
+    # finds the far side gets at most what a closed gap there would get (the middle of the
+    # wall plus the one-voxel overlap). Without this cap, extra depth spread from a thicker
+    # wall nearby into a wall whose skins already meet pushed the far side's skin through
+    # this side's openings, in blocks of the filter's size: torn, stepped patches in the
+    # openings next to kept-edge strips on Matic's part. The nodes the spread reaches
+    # outside the band above (just under the surface) are measured too.
+    reached = np.zeros(d.shape, dtype=bool)
+    reached[np.nonzero((spread > 0) & (d < 0))] = True
+    reached[index] = False
+    more = np.nonzero(reached)
+    del reached
+    for idx, hv in ((index, half), (more, _half_thickness(body, more, depth_grid[more].astype(np.float64) + fill))):
+        cap = np.where(np.isfinite(hv), np.clip(hv + h - depth_grid[idx], 0.0, None), np.inf)
+        spread[idx] = np.minimum(spread[idx], cap.astype(np.float32))
+    return spread if (spread > 0).any() else None
+
+
+def _half_thickness(body, index, limit: np.ndarray) -> np.ndarray:
+    """Half the wall thickness at the nodes `index`: the material is followed inward
+    (against the gradient of the distance) until the path leaves the part on the other
+    side; inf where that is further than 2 * `limit` (no thin wall)."""
+    d, grid, h = body.sdf, body.grid, body.grid.h
+    half = np.full(len(index[0]), np.inf)
+    if len(half) == 0:
+        return half
     start = grid.points(index)
     d0 = d[index].astype(np.float64)
-    # Half the wall thickness up to which a gap may need closing; thicker: no fill.
-    limit = depth_grid[index].astype(np.float64) + fill
-    half = np.full(len(d0), np.inf)
     step = 0.5 * h
 
     def work(lo: int, hi: int) -> None:
@@ -77,22 +117,7 @@ def extra_depth(body, depth, margin: float) -> np.ndarray | None:
         half[lo:hi] = 0.5 * out
 
     run_chunks(work, len(d0), 100_000)
-    thin = np.isfinite(half)
-    gap = np.where(thin, half - depth_grid[index], 0.0)
-    # Half-width of the gap that is left: overlapping by a voxel (closed) up to CLOSE
-    # voxels, the full gap from OPEN voxels on, steeply in between so that the narrow tip
-    # of a closing gap covers as little of the part as possible.
-    close, open_ = CLOSE_VOXELS * h, OPEN_VOXELS * h
-    left = np.clip(-h + (gap - close) * (open_ + h) / (open_ - close), -h, gap)
-    extra = np.where(thin, np.clip(gap - left, 0.0, None), 0.0).astype(np.float32)
-    if not (extra > 0).any():
-        return None
-    out = np.zeros(d.shape, dtype=np.float32)
-    out[index] = extra
-    # A point a little closer to a side face than to the wall's faces looks along the wall
-    # and misses it, leaving a strip of gap along the wall's side; spreading the extra
-    # depth by SPREAD_VOXELS closes that strip. Thick parts have nothing to spread.
-    return ndimage.maximum_filter(out, size=2 * SPREAD_VOXELS + 1)
+    return half
 
 
 def sample_extra(extra: np.ndarray | None, grid, points: np.ndarray) -> np.ndarray | float:
