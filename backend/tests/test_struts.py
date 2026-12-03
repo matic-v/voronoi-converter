@@ -186,6 +186,12 @@ def test_node_of_many_struts_is_not_a_ball(beams: int) -> None:
     assert node_radius("sum") - 2.5 > {4: 0.47, 6: 0.59}[beams] * k  # what it was
 
 
+def test_unknown_fold_is_refused() -> None:
+    segments = np.array([[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]])
+    with pytest.raises(ValueError, match="fold"):
+        StrutEvaluator(segments, np.ones(1), 1.0, 3.0, 0.5, fold="softmx")
+
+
 def test_smooth_min() -> None:
     a, b = np.array([0.0, 1.0, 5.0]), np.array([0.0, 1.5, 0.0])
     assert np.array_equal(smooth_min(a, b, 0.0), [0.0, 1.0, 0.0])

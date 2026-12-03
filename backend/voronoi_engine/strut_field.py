@@ -13,8 +13,12 @@ the pull of every other beam with a soft maximum instead of a sum: the value is
 lowered by (sum of (w_j²)^q)^(1/q) k/4 over the beams j against the nearest one. With
 one other beam this is exactly the two-beam smooth minimum (so every joint of two is
 filleted as before); with n equal beams it is (n - 1)^(1/q) times one pull (q = 4:
-0.33 k with four beams, 0.37 k with six) instead of growing with every beam, and it
-is still smooth. The kept-edge distance (edge_members) keeps
+0.33 k with four beams, 0.37 k with six, 0.50 k with seventeen) instead of growing
+with every beam. The field is continuous, but not smooth everywhere: the pulls are
+measured against the nearest beam, so where the nearest beam changes while three or
+more beams are within the blend radius, the gradient jumps (a node of three
+perpendicular struts: 0.077 per component at (1.9, 1.9, 1.9) from the node, against
+0.044 with the plain fold). The kept-edge distance (edge_members) keeps
 the plain fold ("sum"): its pieces form polylines and fillet bands, not nodes.
 """
 
@@ -87,6 +91,8 @@ class StrutEvaluator:
                  min_spacing: float, fold: str = "softmax"):
         """`fold`: "softmax" combines the beams' pulls with a soft maximum (struts),
         "sum" folds the smooth minimum over them one by one (kept-edge pieces)."""
+        if fold not in ("softmax", "sum"):
+            raise ValueError(f"fold must be 'softmax' or 'sum', not {fold!r}")
         self.a, self.b = segments[:, 0], segments[:, 1]
         self.fold = fold
         # Radius at the two ends of each beam; it varies linearly in between.

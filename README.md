@@ -111,8 +111,9 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   the skin alone, and a warning suggests a smaller interior cell size or a thinner skin. The
   same happens, with its own warning, if making the struts self-supporting removes them all.
 - **Strut joints:** struts are joined with the Blend radius (in the final at least 2 voxels).
-  Where several struts meet, the node grows by at most about a third of the blend radius (four
-  struts; two struts are filleted exactly as two). Struts that reach an open skin (styles A, B)
+  Where several struts meet, the node grows only slowly with their number: by about a third of
+  the blend radius for four struts and half of it for seventeen (two struts are filleted as
+  before). Struts that reach an open skin (styles A, B)
   are aimed at the nearest rib or wall between holes; struts from one node that would land on
   the same spot are drawn once, not on top of each other.
 - **Thin walls** (automatic): where the part is barely thicker than the skin on both sides, the
