@@ -18,7 +18,7 @@ from voronoi_engine.meshing import _flip_bridging_edges
 from voronoi_engine.strut_field import _nodes_near, make_evaluator, sample_segments, strut_field
 from voronoi_engine.supports import _drop
 from voronoi_engine.surface import SurfaceIndex
-from voronoi_engine.thin_core import FILL_VOXELS, extra_depth
+from voronoi_engine.thin_core import FILL_VOXELS, extra_depth, sample_extra
 
 
 def body_of(mesh: trimesh.Trimesh, h: float, depth: float = 0.0) -> BodyField:
@@ -109,8 +109,8 @@ def test_extra_depth_leaves_a_thick_plate_and_its_convex_edges_alone() -> None:
 def test_extra_depth_does_not_spread_into_a_wall_whose_skins_already_meet() -> None:
     # A plate 5 mm thick for x > 0 (a 1 mm gap between the 2 mm skins: closed) and 3 mm
     # for x < 0 (the skins overlap). Spreading the closing depth over the step used to make
-    # the skin of the 3 mm part up to 3 mm deep, through to its other face: on Matic's part
-    # that filled the openings of the other side in blocks (torn patches).
+    # the skin of the 3 mm part up to 3 mm deep, through to its other face: on the user's
+    # part (hase) that widened the kept-edge strips into the openings in blocks (torn patches).
     profile = np.array([(-20.0, 0.0), (20.0, 0.0), (20.0, 5.0), (0.0, 5.0), (0.0, 3.0), (-20.0, 3.0)])
     body, extra = extra_for(test_models._place(test_models._extrude_profile_xz(profile, 30.0)))
     assert extra is not None
@@ -126,6 +126,15 @@ def test_extra_depth_does_not_spread_into_a_wall_whose_skins_already_meet() -> N
     assert e[thick].max() > 0.5  # the 5 mm part is still closed
     # In the 3 mm part, at most the depth a closed gap gets: half the wall plus a voxel.
     assert e[thin].max() <= 1.5 + H - DEPTH + 1e-6
+    # Also where the field is used, on both faces of the 3 mm part next to the step: the
+    # extra depth is interpolated there from nodes inside and outside the part (outside
+    # nodes used to keep the spread value: up to 0.41 mm on the top face and 0.64 mm on
+    # the bottom). 0.02 mm of slack: the inside nodes next to the step measure a half
+    # thickness of about 1.53 mm (their path leans towards the step), cap 0.03 mm.
+    x, y = np.meshgrid(np.linspace(-3.0, -0.3, 28), np.linspace(-5.0, 5.0, 11))
+    for z in (0.0, 0.05, 2.95, 3.0):
+        faces = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, z)])
+        assert sample_extra(extra, body.grid, faces).max() <= 1.5 + H - DEPTH + 0.02
 
 
 # --- gap_fill.narrow_gaps ----------------------------------------------------------------

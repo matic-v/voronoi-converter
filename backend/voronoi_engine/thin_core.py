@@ -60,21 +60,30 @@ def extra_depth(body, depth, margin: float) -> np.ndarray | None:
     # and misses it, leaving a strip of gap along the wall's side; spreading the extra
     # depth by SPREAD_VOXELS closes that strip. Thick parts have nothing to spread.
     spread = ndimage.maximum_filter(out, size=2 * SPREAD_VOXELS + 1)
+    del out
     # The spread must not make the skin deeper than its own wall allows: a node whose ray
     # finds the far side gets at most what a closed gap there would get (the middle of the
-    # wall plus the one-voxel overlap). Without this cap, extra depth spread from a thicker
-    # wall nearby into a wall whose skins already meet pushed the far side's skin through
-    # this side's openings, in blocks of the filter's size: torn, stepped patches in the
-    # openings next to kept-edge strips on Matic's part. The nodes the spread reaches
-    # outside the band above (just under the surface) are measured too.
-    reached = np.zeros(d.shape, dtype=bool)
-    reached[np.nonzero((spread > 0) & (d < 0))] = True
+    # wall plus the one-voxel overlap; this never lowers a node's own value). Without this
+    # cap, extra depth spread from a thicker wall nearby into a wall whose skins already
+    # meet widened the kept-edge member's band (its depth includes the extra depth) into
+    # the openings in blocks of the filter's size: torn, stepped patches next to kept-edge
+    # strips on the user's part (hase). Every inside node the spread reaches is measured,
+    # also those outside the band above. Nodes outside the part matter too, because the
+    # extra depth is interpolated (sample_extra) at the surface: each gets the smallest
+    # cap of the inside nodes around it.
+    inside = d < 0
+    reached = (spread > 0) & inside
     reached[index] = False
     more = np.nonzero(reached)
     del reached
+    cap = np.full(d.shape, np.inf, dtype=np.float32)
     for idx, hv in ((index, half), (more, _half_thickness(body, more, depth_grid[more].astype(np.float64) + fill))):
-        cap = np.where(np.isfinite(hv), np.clip(hv + h - depth_grid[idx], 0.0, None), np.inf)
-        spread[idx] = np.minimum(spread[idx], cap.astype(np.float32))
+        cap[idx] = np.where(np.isfinite(hv), np.clip(hv + h - depth_grid[idx], 0.0, None), np.inf)
+    del more
+    outside_cap = ndimage.minimum_filter(np.where(inside, cap, np.float32(np.inf)), size=3)
+    cap = np.where(inside, cap, outside_cap)
+    del outside_cap, inside
+    np.minimum(spread, cap, out=spread)
     return spread if (spread > 0).any() else None
 
 
