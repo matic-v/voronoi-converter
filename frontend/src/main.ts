@@ -151,16 +151,18 @@ async function runGeneration(mode: "preview" | "final"): Promise<void> {
   hideError();
   setExportable(null); // whatever is on screen is about to be replaced
   showProgress(mode, 0, "Waiting");
+  // The result comes back in the print orientation of the bed face it was generated for.
+  const requested = settings.value;
   try {
     const mesh = await generate(
       current.id,
-      settings.value,
+      requested,
       mode,
       (status) => showProgress(mode, status.progress, status.message),
       controller.signal,
     );
     if (controller.signal.aborted) return;
-    viewport.setResult(mesh.positions, mesh.indices);
+    viewport.setResult(mesh.positions, mesh.indices, requested.bed_normal);
     viewMode.disabled = false;
     viewport.setViewMode(viewMode.value as ViewMode);
     setResultInfo(describeResult(mesh.info), false, resultWarningsOf(mesh.info));

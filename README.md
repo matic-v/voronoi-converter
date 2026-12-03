@@ -167,6 +167,8 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   settings give the same file.
 - **Overhangs** colours faces that overhang more than 45° (build direction Z up).
 - **Show:** Result, Original, or Overlay (original as a transparent ghost over the result).
+  After the bed face changes, the previous result stays on screen until the next one is ready,
+  turned to the new orientation so that it still lies on the original.
 
 ## Acceptance criteria
 

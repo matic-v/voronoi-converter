@@ -55,7 +55,18 @@ export class Viewport {
   /** Turns the original model (and its edges) into the print orientation. */
   private readonly orientGroup = new THREE.Group();
   private originalBox = new THREE.Box3();
+  /**
+   * The result, which the engine returns in the print orientation of the bed face it was
+   * generated for. Its matrix turns that orientation into the one shown now, so a result
+   * kept on screen after the bed face changed (while the next one is generated, or after
+   * a cancel) still lies on the original instead of in its old position.
+   */
   private readonly resultGroup = new THREE.Group();
+  /** Bed face shown now and its orientation matrix; the same for the result's bed face. */
+  private shownBed = [0, 0, -1];
+  private shownOrientation = new THREE.Matrix4();
+  private resultBed = [0, 0, -1];
+  private resultOrientation = new THREE.Matrix4();
   private viewMode: ViewMode = "original";
   private readonly boxHelper = new THREE.Box3Helper(new THREE.Box3(), 0x4cc2a5);
   private readonly labels: HTMLElement[] = [];
@@ -99,6 +110,7 @@ export class Viewport {
     this.addOverhangHighlight(this.resultMaterial);
     this.boxHelper.visible = false;
     this.orientGroup.matrixAutoUpdate = false;
+    this.resultGroup.matrixAutoUpdate = false;
     this.orientGroup.add(this.modelGroup);
     this.scene.add(this.orientGroup, this.resultGroup, this.boxHelper);
     for (let i = 0; i < 3; i++) {
@@ -149,6 +161,24 @@ export class Viewport {
    */
   setOrientation(bedNormal: number[]): void {
     this.needsRender = true;
+    this.shownBed = [...bedNormal];
+    this.shownOrientation = this.orientationMatrix(bedNormal);
+    this.orientGroup.matrix.copy(this.shownOrientation);
+    this.orientGroup.updateMatrixWorld(true);
+    this.placeResult();
+    this.focusBox = new THREE.Box3().setFromObject(this.modelGroup, true);
+    this.boxHelper.box.copy(this.focusBox);
+    this.boxHelper.visible = this.hasModel;
+    const center = this.focusBox.getCenter(new THREE.Vector3());
+    this.grid.position.set(center.x, center.y, this.focusBox.min.z);
+    this.bedZ.value = this.focusBox.min.z;
+  }
+
+  /**
+   * Loaded-model coordinates -> print orientation for the bed face `bedNormal`, the same
+   * transform as orient() in orientation.py.
+   */
+  private orientationMatrix(bedNormal: number[]): THREE.Matrix4 {
     const n = new THREE.Vector3(...bedNormal).normalize();
     const down = new THREE.Vector3(0, 0, -1);
     const matrix = new THREE.Matrix4();
@@ -174,14 +204,14 @@ export class Viewport {
         matrix.premultiply(new THREE.Matrix4().makeTranslation(0, 0, this.originalBox.min.z - lowest));
       }
     }
-    this.orientGroup.matrix.copy(matrix);
-    this.orientGroup.updateMatrixWorld(true);
-    this.focusBox = new THREE.Box3().setFromObject(this.modelGroup, true);
-    this.boxHelper.box.copy(this.focusBox);
-    this.boxHelper.visible = this.hasModel;
-    const center = this.focusBox.getCenter(new THREE.Vector3());
-    this.grid.position.set(center.x, center.y, this.focusBox.min.z);
-    this.bedZ.value = this.focusBox.min.z;
+    return matrix;
+  }
+
+  /** Result orientation -> loaded model -> orientation shown now (exactly none if they match). */
+  private placeResult(): void {
+    if (this.resultBed.every((v, i) => v === this.shownBed[i])) this.resultGroup.matrix.identity();
+    else this.resultGroup.matrix.copy(this.shownOrientation).multiply(this.resultOrientation.clone().invert());
+    this.resultGroup.updateMatrixWorld(true);
   }
 
   /** Height above the bed (mm) of a point given in loaded-model coordinates. */
@@ -208,10 +238,16 @@ export class Viewport {
     return { normal: [round(n.x), round(n.y), round(n.z)], point: [local.x, local.y, local.z] };
   }
 
-  /** Show a generated result (indexed triangles), replacing the previous one. */
-  setResult(positions: Float32Array, indices: Uint32Array): void {
+  /**
+   * Show a generated result (indexed triangles, in the print orientation of the bed face
+   * `bedNormal` it was generated with), replacing the previous one.
+   */
+  setResult(positions: Float32Array, indices: Uint32Array, bedNormal: number[]): void {
     this.needsRender = true;
     this.clearResult();
+    this.resultBed = [...bedNormal];
+    this.resultOrientation = this.orientationMatrix(bedNormal);
+    this.placeResult();
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
     geometry.setIndex(new THREE.BufferAttribute(indices, 1));

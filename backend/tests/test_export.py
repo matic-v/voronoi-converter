@@ -16,9 +16,10 @@ from voronoi_engine.export import (export_stem, settings_document, settings_from
                                    to_binary_stl)
 from voronoi_engine.generate import generate
 from voronoi_engine.mesh_io import load_stl
+from voronoi_engine.orientation import oriented
 from voronoi_engine.repair import repair, validate
 from voronoi_engine.settings import Settings
-from voronoi_server.app import app
+from voronoi_server.app import app, unpack_mesh
 
 client = TestClient(app)
 
@@ -300,6 +301,33 @@ def test_3mf_export_through_the_api() -> None:
         document = client.get(f"/api/jobs/{final}/export.json?format={chosen}").json()
         assert document["settings"]["export_format"] == chosen
     assert client.get(f"/api/jobs/{final}/export.json?format=obj").status_code == 422
+
+
+def test_tilted_bed_results_and_exports_are_in_the_print_orientation() -> None:
+    """Preview, final, STL and 3MF all come back in the print orientation of the bed face
+    they were generated for (the viewport places the result by that orientation)."""
+    stl = test_models.to_binary_stl(test_models.bracket())
+    model = client.post("/api/models", files={"file": ("b.stl", stl, "model/stl")}).json()["id"]
+    bed = [0.0, -0.6, -0.8]  # tilted about X by about 37 degrees
+    expected = oriented(load_stl(stl), bed).info
+    as_loaded = load_stl(stl).info
+    assert np.abs(np.subtract(expected.bounds_max, as_loaded.bounds_max)).max() > 5
+    settings = Settings(surface_style="solid", interior_style="hollow", quality="draft",
+                        bed_normal=bed).model_dump(mode="json")
+
+    def assert_print_frame(vertices) -> None:
+        # Within a mm (the coarse preview rounds the tilted corners off); the as-loaded
+        # frame would be more than 5 mm off.
+        np.testing.assert_allclose(np.min(vertices, axis=0), expected.bounds_min, atol=1.0)
+        np.testing.assert_allclose(np.max(vertices, axis=0), expected.bounds_max, atol=1.0)
+
+    for mode in ("preview", "final"):
+        job = run_job(model, settings, mode)
+        assert_print_frame(unpack_mesh(client.get(f"/api/jobs/{job}/result").content)[0])
+    stl_out = trimesh.load(io.BytesIO(client.get(f"/api/jobs/{job}/export.stl").content),
+                           file_type="stl", process=False)
+    assert_print_frame(stl_out.vertices)
+    assert_print_frame(read_3mf(client.get(f"/api/jobs/{job}/export.3mf").content)[0])
 
 
 def test_fit_splits_a_corner_only_once() -> None:
