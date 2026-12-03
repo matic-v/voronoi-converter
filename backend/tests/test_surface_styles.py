@@ -248,6 +248,30 @@ def test_struts_end_on_skin_material(meshes, surface: str) -> None:
     assert (-index.signed_distance(others) > depth - 0.6).all()
 
 
+def test_struts_from_one_node_are_not_aimed_at_one_spot_twice(meshes) -> None:
+    """Two struts leaving a node side by side used to be re-aimed at the same wall point
+    and lay on top of each other: a fatter strut with a tent where it met the skin
+    (the user's part had 13 such pairs). One is kept; a strut aimed elsewhere stays."""
+    from voronoi_engine.skin_attach import attach_edges_to_skin
+
+    mesh = meshes["cube_50"]
+    lo, hi = np.asarray(mesh.info.bounds_min), np.asarray(mesh.info.bounds_max)
+    body = BodyField(mesh.vertices, mesh.faces, Grid.for_bounds(lo, hi, 0.5))
+    body.ensure_depth(4.0)
+    pattern = SurfacePattern(surface_seeds(mesh.vertices[mesh.faces], 10.0, np.random.default_rng(1)))
+    node = lo + np.array([25.0, 25.0, 10.0])  # 10 mm above the bottom face
+    down = node + np.array([0.0, 0.0, -12.0])
+    edges = np.array([[node, down], [node, down + np.array([0.05, 0.05, 0.0])],
+                      [node, node + np.array([0.0, 30.0, 0.0])]])  # the last one goes elsewhere
+    depth = lambda p: np.full(len(p), 2.0)
+    both, count = attach_edges_to_skin(edges, body, pattern, depth)
+    assert count == 3  # without a strut radius nothing is dropped
+    assert np.linalg.norm(both[0, 1] - both[1, 1]) < 1.0  # the two land on one spot
+    once, count = attach_edges_to_skin(edges, body, pattern, depth, strut_radius=1.0)
+    assert count == 2
+    assert np.linalg.norm(once[0, 1] - once[1, 1]) > 10.0
+
+
 @pytest.mark.parametrize("name", MODELS)
 @pytest.mark.parametrize("surface", ["perforated", "rib_lattice"])
 def test_open_skin_with_struts_leaves_no_loose_stubs(meshes, name: str, surface: str) -> None:

@@ -2,6 +2,20 @@
 
 Values are (distance to the beam axis - beam radius), combined across beams with a
 smooth minimum so that joints are filleted by the blend radius.
+
+Joints of many beams. The polynomial smooth minimum of two values a <= b lowers a by
+w² k/4, with w = (k - (b - a)) / k (zero once b is a blend radius k above a). Folding it
+over all beams lowers the value once more for every further beam, and around a node all
+the beams' round ends give the same value: the node became a ball, 0.25 k larger than
+the strut radius with two beams, 0.48 k with four and 0.60 k with six (the user's part:
+up to 1.1 mm on 2.5 mm struts with the 1.67 mm blend of the final). So struts combine
+the pull of every other beam with a soft maximum instead of a sum: the value is
+lowered by (sum of (w_j²)^q)^(1/q) k/4 over the beams j against the nearest one. With
+one other beam this is exactly the two-beam smooth minimum (so every joint of two is
+filleted as before); with n equal beams it is (n - 1)^(1/q) times one pull (q = 4:
+0.33 k with four beams, 0.37 k with six) instead of growing with every beam, and it
+is still smooth. The kept-edge distance (edge_members) keeps
+the plain fold ("sum"): its pieces form polylines and fillet bands, not nodes.
 """
 
 from __future__ import annotations
@@ -20,6 +34,10 @@ from .parallel import kd_workers, run_chunks
 CHUNK = 20_000
 FIRST_K = 16
 MAX_K = 128
+# Exponent of the soft maximum that combines the pulls of the beams at a joint (see the
+# module docstring). Larger is closer to "the strongest pull only", which creases where
+# the second and third beam swap; 4 keeps a 4-beam node within 0.33 k of the strut.
+JOINT_SOFTMAX_Q = 4.0
 
 
 def smooth_min(a: np.ndarray, b: np.ndarray, k: float) -> np.ndarray:
@@ -66,8 +84,11 @@ class StrutEvaluator:
     """Evaluates the smooth union of capsules at arbitrary points."""
 
     def __init__(self, segments: np.ndarray, radius: np.ndarray, blend: float, reach: float,
-                 min_spacing: float):
+                 min_spacing: float, fold: str = "softmax"):
+        """`fold`: "softmax" combines the beams' pulls with a soft maximum (struts),
+        "sum" folds the smooth minimum over them one by one (kept-edge pieces)."""
         self.a, self.b = segments[:, 0], segments[:, 1]
+        self.fold = fold
         # Radius at the two ends of each beam; it varies linearly in between.
         radius = np.asarray(radius, dtype=np.float64)
         if radius.ndim == 1:
@@ -106,9 +127,14 @@ class StrutEvaluator:
             self.radius_a[beam] + (self.radius_b[beam] - self.radius_a[beam]) * along)
         values.sort(axis=1)
 
-        # Folding from the smallest value makes the smooth minimum independent of beam order.
         result = values[:, 0].copy()
-        if self.blend > 0:
+        if self.blend > 0 and self.fold == "softmax":
+            # Pull of every other beam against the nearest, combined by a soft maximum.
+            weight = np.clip(self.blend - (values[:, 1:] - result[:, None]), 0.0, None) / self.blend
+            pull = weight * weight
+            result -= np.sum(pull ** JOINT_SOFTMAX_Q, axis=1) ** (1.0 / JOINT_SOFTMAX_Q) * (self.blend / 4.0)
+        elif self.blend > 0:
+            # Folding from the smallest value makes the smooth minimum independent of beam order.
             for j in range(1, k):
                 gap = values[:, j] - result
                 if not (gap < self.blend).any():
@@ -119,9 +145,13 @@ class StrutEvaluator:
         # If even the furthest of the k samples is within range, beams may have been missed.
         # Only beams whose value is below result + blend can change the result, and such a
         # beam has a sample within (axis distance + half a spacing) of the point. The result
-        # from fewer beams is never too small, so this bound is safe. (Without it, points
+        # from fewer beams is never too small (either fold only lowers it with more beams),
+        # so this bound is safe. (Without it, points
         # along a long chain of short beams, whose samples are all close, took the slow path.)
-        relevant = np.clip(result + self.blend + self.radius_max, 0.0, None) + 0.5 * self.spacing
+        # (The soft maximum measures every pull against the nearest beam, not against the
+        # lowered result, so there the bound starts from the nearest beam's value.)
+        lowest = values[:, 0] if self.fold == "softmax" else result
+        relevant = np.clip(lowest + self.blend + self.radius_max, 0.0, None) + 0.5 * self.spacing
         limit = np.minimum(np.hypot(self.influence, 0.5 * self.spacing), relevant)
         crowded = distance[:, -1] <= limit
         if crowded.any() and k < min(MAX_K, self.sample_count):
@@ -136,13 +166,13 @@ def strut_margin(blend: float, h: float) -> float:
 
 
 def make_evaluator(segments: np.ndarray, radius: np.ndarray, blend: float, h: float,
-                   margin: float | None = None) -> StrutEvaluator | None:
+                   margin: float | None = None, fold: str = "softmax") -> StrutEvaluator | None:
     """Evaluator of the beams, or None when there are none (no struts left after fitting
     them to the skin): the field is then "far" everywhere."""
     if len(segments) == 0:
         return None
     reach = float(np.max(radius)) + (strut_margin(blend, h) if margin is None else margin)
-    return StrutEvaluator(segments, radius, blend, reach, min_spacing=h)
+    return StrutEvaluator(segments, radius, blend, reach, min_spacing=h, fold=fold)
 
 
 def strut_field(grid: Grid, body_sdf: np.ndarray, segments: np.ndarray, radius: np.ndarray,

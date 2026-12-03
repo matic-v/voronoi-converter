@@ -39,7 +39,8 @@ def edge_distance(segments: np.ndarray, h: float, reach: float) -> StrutEvaluato
     only pieces that meet at an angle are blended. Along a curved edge the blend still
     lowers the distance everywhere: the strip there is 0.13-0.17 mm wider than set."""
     segments = merge_collinear(segments)
-    return make_evaluator(segments, np.zeros(len(segments)), KEEP_BLEND_VOXELS * h, h, margin=reach)
+    return make_evaluator(segments, np.zeros(len(segments)), KEEP_BLEND_VOXELS * h, h, margin=reach,
+                          fold="sum")
 
 
 def merge_collinear(segments: np.ndarray, tolerance: float = COLLINEAR_MM) -> np.ndarray:
