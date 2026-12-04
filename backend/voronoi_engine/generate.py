@@ -205,6 +205,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
             # Nodes just under an opening would show through it as knobs: onto a rib.
             edges, _ = snap_shallow_nodes(
                 edges, body, pattern, depth_at, reach=radius * thickest + blend,
+                strut_radius=radius * thickest,
                 skin_value=lambda points, skin=skin: ndimage.map_coordinates(
                     skin, grid.to_index(points).T, order=1, mode="nearest"))
             if len(edges) == 0:  # every strut lay in or beyond the skin

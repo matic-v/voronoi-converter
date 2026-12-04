@@ -313,6 +313,64 @@ def test_shallow_node_under_an_opening_is_moved_onto_a_rib(meshes) -> None:
     assert np.array_equal(again, out)
 
 
+def test_shallow_nodes_joined_by_a_short_strut_move_as_one(meshes) -> None:
+    """Two shallow nodes 0.5 mm apart under one opening used to be moved one by one: to two
+    spots near each other (a strut of a few micrometres, which still fattens the joint)
+    or to two different walls (a bar across the hole). They move together, as one node."""
+    from voronoi_engine.skin_attach import snap_shallow_nodes
+
+    mesh = meshes["cube_50"]
+    lo, hi = np.asarray(mesh.info.bounds_min), np.asarray(mesh.info.bounds_max)
+    body = BodyField(mesh.vertices, mesh.faces, Grid.for_bounds(lo, hi, 0.5))
+    body.ensure_depth(8.0)
+    pattern = SurfacePattern(surface_seeds(mesh.vertices[mesh.faces], 10.0, np.random.default_rng(1)))
+    depth = 2.0
+    skin_depth = lambda p: np.full(len(p), depth)  # noqa: E731
+    skin_value = lambda p: pattern.wall_distance(p, 0.0) - 1.0  # noqa: E731
+    top = pattern.seeds[(pattern.seeds[:, 2] > hi[2] - 0.01)
+                        & (np.abs(pattern.seeds[:, :2] - (lo[:2] + hi[:2]) / 2) < 12).all(axis=1)]
+    seed = top[np.argmax(pattern.wall_distance(top, 0.0))]
+    a = seed - np.array([0.0, 0.0, depth + 1.0])
+    b = a + np.array([0.5, 0.0, 0.0])
+    edges = np.array([[a, b], [a, a + [0.0, -6.0, -12.0]], [a, a + [-6.0, 0.0, -12.0]],
+                      [b, b + [0.0, 6.0, -12.0]], [b, b + [6.0, 0.0, -12.0]]])
+    out, moved = snap_shallow_nodes(edges, body, pattern, skin_depth, skin_value, 2.0,
+                                    strut_radius=1.0)
+    assert moved == 2 and len(out) == 4  # the short strut between them is gone
+    assert np.array_equal(out[:, 0], np.repeat(out[:1, 0], 4, axis=0))  # one node
+    assert abs(pattern.wall_distance(out[:1, 0], 0.0)[0]) < 0.25
+    assert np.array_equal(out[:, 1], edges[1:, 1])
+
+
+@pytest.mark.parametrize("surface", ["perforated", "rib_lattice"])
+def test_moving_shallow_nodes_leaves_no_short_strut(meshes, surface: str) -> None:
+    """Moved nodes land on any node within a strut radius: no strut at a moved node is
+    shorter than that (they were down to 0.002 mm), and no new short struts appear."""
+    import voronoi_engine.generate as pipeline
+
+    captured = {}
+    original = pipeline.snap_shallow_nodes
+
+    def spy(edges, *args, **kwargs):
+        out, moved = original(edges, *args, **kwargs)
+        captured.update(before=edges, after=out, moved=moved, radius=kwargs["strut_radius"])
+        return out, moved
+
+    pipeline.snap_shallow_nodes = spy
+    try:
+        result = generate(meshes["cube_50"], Settings(surface_style=surface), "preview")
+    finally:
+        pipeline.snap_shallow_nodes = original
+    before, after, r = captured["before"], captured["after"], captured["radius"]
+    assert result.valid and captured["moved"] > 0
+    old = {tuple(p) for p in np.round(before.reshape(-1, 3), 5)}
+    new_end = np.array([tuple(p) not in old for p in np.round(after.reshape(-1, 3), 5)]).reshape(-1, 2)
+    length = np.linalg.norm(after[:, 1] - after[:, 0], axis=1)
+    assert new_end.any() and length[new_end.any(axis=1)].min() >= r - 1e-6
+    short = lambda e: int((np.linalg.norm(e[:, 1] - e[:, 0], axis=1) < 0.5).sum())  # noqa: E731
+    assert short(after) <= short(before)
+
+
 @pytest.mark.parametrize("name", MODELS)
 @pytest.mark.parametrize("surface", ["perforated", "rib_lattice"])
 def test_open_skin_with_struts_leaves_no_loose_stubs(meshes, name: str, surface: str) -> None:
