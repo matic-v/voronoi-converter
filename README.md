@@ -115,7 +115,9 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   the blend radius for four struts and half of it for seventeen (two struts are filleted as
   before). Struts that reach an open skin (styles A, B)
   are aimed at the nearest rib or wall between holes; struts from one node that would land on
-  the same spot are drawn once, not on top of each other.
+  the same spot are drawn once, not on top of each other. A strut node that would lie just
+  under an opening (within a strut radius plus the blend radius of the skin's inner face), where
+  it would show through the hole as a knob, is moved onto the nearest rib or wall, with its struts.
 - **Thin walls** (automatic): where the part is barely thicker than the skin on both sides, the
   skins of the two sides would leave a gap in the middle too narrow for the voxel grid (it comes
   out as a torn, ragged rim). Gaps up to 2 voxels on each side of the middle are closed (the
@@ -146,7 +148,9 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
     (*Cell stretch*, default 2×) so most struts are steep; struts flatter than the *Max overhang
     angle* (default 45° from vertical) and longer than the *Max bridge length* (default 8 mm) are
     removed; and, from the bed up, every node that has nothing under it gets a strut down to a
-    supported node, to skin material or to the bed. A node the printer would have to start in
+    supported node, to skin material or to the bed. A strut end left free inside the part (by
+    removing a bridge, for example) is removed back to the nearest joint instead of being held up
+    by a long extra strut. A node the printer would have to start in
     mid-air is thus avoided (inside a closed part, support there could never be removed). With a
     skin the result is fully self-supporting; without one (style None) nodes that cannot be held
     are reported.

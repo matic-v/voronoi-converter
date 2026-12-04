@@ -272,6 +272,47 @@ def test_struts_from_one_node_are_not_aimed_at_one_spot_twice(meshes) -> None:
     assert np.linalg.norm(once[0, 1] - once[1, 1]) > 10.0
 
 
+def test_shallow_node_under_an_opening_is_moved_onto_a_rib(meshes) -> None:
+    """A lattice node just below the skin under an opening showed through the hole as a
+    knob (the user circled three). It is moved onto the nearest rib with its struts; a
+    node deeper down, or one already under a rib, stays where it is."""
+    from voronoi_engine.skin_attach import nearest_wall_points, snap_shallow_nodes
+
+    mesh = meshes["cube_50"]
+    lo, hi = np.asarray(mesh.info.bounds_min), np.asarray(mesh.info.bounds_max)
+    body = BodyField(mesh.vertices, mesh.faces, Grid.for_bounds(lo, hi, 0.5))
+    body.ensure_depth(8.0)
+    pattern = SurfacePattern(surface_seeds(mesh.vertices[mesh.faces], 10.0, np.random.default_rng(1)))
+    depth, half_rib, reach = 2.0, 1.0, 2.0
+    skin_depth = lambda p: np.full(len(p), depth)  # noqa: E731
+    skin_value = lambda p: pattern.wall_distance(p, 0.0) - half_rib  # noqa: E731  ribs (B)
+    # A cell in the middle of the top face: its seed lies in the opening.
+    top = pattern.seeds[(pattern.seeds[:, 2] > hi[2] - 0.01)
+                        & (np.abs(pattern.seeds[:, :2] - (lo[:2] + hi[:2]) / 2) < 12).all(axis=1)]
+    seed = top[np.argmax(pattern.wall_distance(top, 0.0))]
+    rib = nearest_wall_points(seed[None], body, pattern)[0][0]
+    down = np.array([0.0, 0.0, 1.0])
+
+    def node_with_struts(at, below):
+        p = at - down * below
+        return [[p, p - 12 * down], [p, p + np.array([6.0, 0.0, -12.0])]]
+
+    shallow = node_with_struts(seed, depth + 1.0)
+    deep = node_with_struts(seed, depth + reach + 1.5)
+    under_rib = node_with_struts(rib, depth + 1.0)
+    edges = np.array(shallow + deep + under_rib)
+    out, moved = snap_shallow_nodes(edges, body, pattern, skin_depth, skin_value, reach)
+    assert moved == 1 and len(out) == len(edges)
+    node = out[0, 0]
+    assert np.array_equal(out[1, 0], node)  # both struts went with it
+    assert abs(pattern.wall_distance(node[None], 0.0)[0]) < 0.25  # on a rib...
+    assert -body.surface.signed_distance(node[None])[0] == pytest.approx(0.6 * depth, abs=0.1)
+    # ...the far ends and the other nodes are exactly where they were.
+    assert np.array_equal(out[:2, 1], edges[:2, 1]) and np.array_equal(out[2:], edges[2:])
+    again, _ = snap_shallow_nodes(edges, body, pattern, skin_depth, skin_value, reach)
+    assert np.array_equal(again, out)
+
+
 @pytest.mark.parametrize("name", MODELS)
 @pytest.mark.parametrize("surface", ["perforated", "rib_lattice"])
 def test_open_skin_with_struts_leaves_no_loose_stubs(meshes, name: str, surface: str) -> None:

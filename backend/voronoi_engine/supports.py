@@ -14,6 +14,12 @@ alpha (from vertical; 45 degrees by default):
    strut down to skin material (vertical, or leaning up to the limit) or the bed.
    With a skin, a node that still cannot be held (just over a gap in the floor) is
    removed with its struts; without one it is reported.
+3. A strut end left free inside the part (a node with one strut that reaches neither
+   the skin nor the bed, typically left by removing a bridge or a node) is removed with
+   its strut, repeatedly, so a chain hanging from the lattice goes back to the nearest
+   joint. Holding such an end from below used to add a long drop strut to it, which
+   showed as an elbow standing in the cells; the free end itself is a stub with a round
+   cap that carries nothing.
 
 The cells themselves are stretched along Z beforehand (see lattice.interior_edges),
 which turns most struts steep and leaves little to fix.
@@ -37,6 +43,7 @@ class SupportReport:
     added_struts: int = 0
     added_drops: int = 0
     removed_nodes: int = 0  # with a skin: nodes over a gap, too low to reach skin material
+    pruned_struts: int = 0  # struts of free ends (nodes with one strut, touching nothing)
     unsupported: int = 0  # nodes that could not be held (style None, nothing below)
     notes: list[str] = field(default_factory=list)
 
@@ -60,9 +67,10 @@ def make_self_supporting(edges: np.ndarray, body: BodyField, *, overhang_deg: fl
         total.added_struts += report.added_struts
         total.added_drops += report.added_drops
         total.removed_nodes += report.removed_nodes
+        total.pruned_struts += report.pruned_struts
         total.unsupported = report.unsupported
         if not (report.removed_bridges or report.added_struts or report.added_drops
-                or report.removed_nodes):
+                or report.removed_nodes or report.pruned_struts):
             break
     return edges, total
 
@@ -102,6 +110,14 @@ def _one_pass(edges: np.ndarray, body: BodyField, *, overhang_deg: float, max_br
         report.removed_bridges += int(leaves_down.sum())
         pair, length, elevation = pair[~leaves_down], length[~leaves_down], elevation[~leaves_down]
     on_bed = nodes[:, 2] <= bed_z + ON_BED_MM
+    # 3. Free ends go (before anything is added to hold them).
+    free = inside & ~on_bed & (depth > (0.0 if skin_depth is None else skin_depth) + strut_radius)
+    pruned = _free_end_struts(pair, free, len(nodes))
+    report.pruned_struts = int(pruned.sum())
+    pair, length, elevation = pair[~pruned], length[~pruned], elevation[~pruned]
+    # A node with no strut left (its only one was a bridge or a free end) needs no holding:
+    # a strut added to it would be a new free end.
+    inside &= np.bincount(pair.reshape(-1), minlength=len(nodes)) > 0
     on_skin = np.zeros(len(nodes), dtype=bool)
     if skin_depth is not None:
         near = inside & (depth <= skin_depth + strut_radius)
@@ -175,6 +191,19 @@ def _one_pass(edges: np.ndarray, body: BodyField, *, overhang_deg: float, max_br
     if added:
         result = np.concatenate([result, np.array(added)])
     return result, report
+
+
+def _free_end_struts(pair: np.ndarray, free: np.ndarray, count: int) -> np.ndarray:
+    """Mask of the struts to remove: those at a free node (`free`) that has one strut,
+    repeated until none is left, so a hanging chain goes back to the nearest joint."""
+    gone = np.zeros(len(pair), dtype=bool)
+    while True:
+        valence = np.bincount(pair[~gone].reshape(-1), minlength=count)
+        end = free & (valence == 1)
+        cut = ~gone & (end[pair[:, 0]] | end[pair[:, 1]])
+        if not cut.any():
+            return gone
+        gone |= cut
 
 
 def _drop(p: np.ndarray, body: BodyField, skin_depth: float | None, radius: float,

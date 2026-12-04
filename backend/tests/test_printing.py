@@ -176,6 +176,27 @@ def test_unsupportable_nodes_are_reported() -> None:
     assert not any("could not be held" in w for w in with_skin.warnings)
 
 
+def test_free_ends_are_removed_not_held(cube) -> None:
+    """A strut end left free inside the part (here: by removing a long bridge) used to get
+    a long drop strut, an elbow standing in the cells. It is removed back to the nearest
+    joint instead, and a node left with no strut gets none."""
+    lo, hi = np.asarray(cube.info.bounds_min), np.asarray(cube.info.bounds_max)
+    body = BodyField(cube.vertices, cube.faces, Grid.for_bounds(lo, hi, 1.0))
+    mid = (lo + hi) / 2
+    joint = np.array([mid[0], mid[1], lo[2] + 20.0])
+    feet = [joint + np.array([-8.0, 0.0, -20.0]), joint + np.array([8.0, 0.0, -20.0])]
+    up = joint + np.array([0.0, 2.0, 10.0])  # steep strut up to the end of a long bridge
+    edges = np.array([[joint, feet[0]], [joint, feet[1]],
+                      [joint, up], [up, up + np.array([0.0, -6.0, 8.0])],  # chain to a free end
+                      [up, up + np.array([15.0, 0.0, 1.0])]])  # long bridge: removed
+    out, report = supports.make_self_supporting(
+        edges, body, overhang_deg=45.0, max_bridge=8.0, reach=30.0, strut_radius=1.0,
+        skin_depth=None, bed_z=lo[2])
+    assert report.removed_bridges == 1 and report.pruned_struts == 2
+    assert report.added_struts == 0 and report.added_drops == 0
+    assert len(out) == 2 and {tuple(np.round(e[1], 6)) for e in out} == {tuple(f) for f in feet}
+
+
 def test_self_supporting_off_keeps_the_old_lattice(cube) -> None:
     off = generate(cube, Settings(self_supporting=False, pointed_holes=False), "preview")
     on = generate(cube, Settings(pointed_holes=False), "preview")
