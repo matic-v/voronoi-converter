@@ -29,7 +29,7 @@ from .edge_members import (blend_used, edge_distance, edge_rounding_range, membe
 from .exact_field import ExactField
 from .settings import SMOOTHING_LEVELS, Settings
 from .smoothing import MAX_TRIANGLES, allowed_levels, max_triangles, smooth
-from .skin_attach import attach_edges_to_skin, snap_shallow_nodes
+from .skin_attach import ZONE_FRACTION, attach_edges_to_skin
 from .supports import make_self_supporting
 from . import gap_fill
 from .thin_core import FILL_VOXELS, extra_depth, sample_extra
@@ -200,12 +200,11 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
             def depth_at(points: np.ndarray) -> np.ndarray:
                 return nominal * grading.thickness_scale(points)
 
-            edges, attached = attach_edges_to_skin(edges, body, pattern, depth_at,
-                                                   strut_radius=radius * thickest)
-            # Nodes just under an opening would show through it as knobs: onto a rib.
-            edges, _ = snap_shallow_nodes(
-                edges, body, pattern, depth_at, reach=radius * thickest + blend,
-                strut_radius=radius * thickest,
+            # Under an opening the skin counts as deeper (ZONE_FRACTION of a strut radius
+            # plus the blend radius): a node there would show through the hole as a knob.
+            edges, attached = attach_edges_to_skin(
+                edges, body, pattern, depth_at, strut_radius=radius * thickest,
+                zone=ZONE_FRACTION * (radius * thickest + blend),
                 skin_value=lambda points, skin=skin: ndimage.map_coordinates(
                     skin, grid.to_index(points).T, order=1, mode="nearest"))
             if len(edges) == 0:  # every strut lay in or beyond the skin

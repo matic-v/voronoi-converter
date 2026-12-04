@@ -272,21 +272,21 @@ def test_struts_from_one_node_are_not_aimed_at_one_spot_twice(meshes) -> None:
     assert np.linalg.norm(once[0, 1] - once[1, 1]) > 10.0
 
 
-def test_shallow_node_under_an_opening_is_moved_onto_a_rib(meshes) -> None:
+def test_a_node_just_under_an_opening_is_not_kept(meshes) -> None:
     """A lattice node just below the skin under an opening showed through the hole as a
-    knob (the user circled three). It is moved onto the nearest rib with its struts; a
-    node deeper down, or one already under a rib, stays where it is."""
-    from voronoi_engine.skin_attach import nearest_wall_points, snap_shallow_nodes
+    knob (the user circled three). There the skin counts as deeper by `zone`: the node
+    is an outer end, and the struts to it from deeper nodes are re-aimed at walls. The
+    same node under a rib, and a node deeper down, stay."""
+    from voronoi_engine.skin_attach import attach_edges_to_skin, nearest_wall_points
 
     mesh = meshes["cube_50"]
     lo, hi = np.asarray(mesh.info.bounds_min), np.asarray(mesh.info.bounds_max)
     body = BodyField(mesh.vertices, mesh.faces, Grid.for_bounds(lo, hi, 0.5))
     body.ensure_depth(8.0)
     pattern = SurfacePattern(surface_seeds(mesh.vertices[mesh.faces], 10.0, np.random.default_rng(1)))
-    depth, half_rib, reach = 2.0, 1.0, 2.0
+    depth, zone = 2.0, 2.0
     skin_depth = lambda p: np.full(len(p), depth)  # noqa: E731
-    skin_value = lambda p: pattern.wall_distance(p, 0.0) - half_rib  # noqa: E731  ribs (B)
-    # A cell in the middle of the top face: its seed lies in the opening.
+    skin_value = lambda p: pattern.wall_distance(p, 0.0) - 1.0  # noqa: E731  ribs (B)
     top = pattern.seeds[(pattern.seeds[:, 2] > hi[2] - 0.01)
                         & (np.abs(pattern.seeds[:, :2] - (lo[:2] + hi[:2]) / 2) < 12).all(axis=1)]
     seed = top[np.argmax(pattern.wall_distance(top, 0.0))]
@@ -298,77 +298,99 @@ def test_shallow_node_under_an_opening_is_moved_onto_a_rib(meshes) -> None:
         return [[p, p - 12 * down], [p, p + np.array([6.0, 0.0, -12.0])]]
 
     shallow = node_with_struts(seed, depth + 1.0)
-    deep = node_with_struts(seed, depth + reach + 1.5)
+    deep = node_with_struts(seed, depth + zone + 1.5)
     under_rib = node_with_struts(rib, depth + 1.0)
     edges = np.array(shallow + deep + under_rib)
-    out, moved = snap_shallow_nodes(edges, body, pattern, skin_depth, skin_value, reach)
-    assert moved == 1 and len(out) == len(edges)
-    node = out[0, 0]
-    assert np.array_equal(out[1, 0], node)  # both struts went with it
-    assert abs(pattern.wall_distance(node[None], 0.0)[0]) < 0.25  # on a rib...
-    assert -body.surface.signed_distance(node[None])[0] == pytest.approx(0.6 * depth, abs=0.1)
-    # ...the far ends and the other nodes are exactly where they were.
-    assert np.array_equal(out[:2, 1], edges[:2, 1]) and np.array_equal(out[2:], edges[2:])
-    again, _ = snap_shallow_nodes(edges, body, pattern, skin_depth, skin_value, reach)
+    out, count = attach_edges_to_skin(edges, body, pattern, skin_depth, strut_radius=0.5,
+                                      skin_value=skin_value, zone=zone)
+    ends = {tuple(p) for p in np.round(out.reshape(-1, 3), 6)}
+    assert tuple(np.round(edges[0, 0], 6)) not in ends  # the shallow node is gone
+    assert count == 2 and np.array_equal(out[:4], edges[2:])  # the other two stay as they were
+    re_aimed = out[4:]
+    assert np.array_equal(re_aimed[:, 0], edges[:2, 1])  # from the deeper ends...
+    assert np.abs(pattern.wall_distance(re_aimed[:, 1], 0.0)).max() < 0.25  # ...to walls
+    anchor_depth = -body.surface.signed_distance(re_aimed[:, 1])
+    assert np.allclose(anchor_depth, 0.6 * depth, atol=0.1)
+    again, _ = attach_edges_to_skin(edges, body, pattern, skin_depth, strut_radius=0.5,
+                                    skin_value=skin_value, zone=zone)
     assert np.array_equal(again, out)
-
-
-def test_shallow_nodes_joined_by_a_short_strut_move_as_one(meshes) -> None:
-    """Two shallow nodes 0.5 mm apart under one opening used to be moved one by one: to two
-    spots near each other (a strut of a few micrometres, which still fattens the joint)
-    or to two different walls (a bar across the hole). They move together, as one node."""
-    from voronoi_engine.skin_attach import snap_shallow_nodes
-
-    mesh = meshes["cube_50"]
-    lo, hi = np.asarray(mesh.info.bounds_min), np.asarray(mesh.info.bounds_max)
-    body = BodyField(mesh.vertices, mesh.faces, Grid.for_bounds(lo, hi, 0.5))
-    body.ensure_depth(8.0)
-    pattern = SurfacePattern(surface_seeds(mesh.vertices[mesh.faces], 10.0, np.random.default_rng(1)))
-    depth = 2.0
-    skin_depth = lambda p: np.full(len(p), depth)  # noqa: E731
-    skin_value = lambda p: pattern.wall_distance(p, 0.0) - 1.0  # noqa: E731
-    top = pattern.seeds[(pattern.seeds[:, 2] > hi[2] - 0.01)
-                        & (np.abs(pattern.seeds[:, :2] - (lo[:2] + hi[:2]) / 2) < 12).all(axis=1)]
-    seed = top[np.argmax(pattern.wall_distance(top, 0.0))]
-    a = seed - np.array([0.0, 0.0, depth + 1.0])
-    b = a + np.array([0.5, 0.0, 0.0])
-    edges = np.array([[a, b], [a, a + [0.0, -6.0, -12.0]], [a, a + [-6.0, 0.0, -12.0]],
-                      [b, b + [0.0, 6.0, -12.0]], [b, b + [6.0, 0.0, -12.0]]])
-    out, moved = snap_shallow_nodes(edges, body, pattern, skin_depth, skin_value, 2.0,
-                                    strut_radius=1.0)
-    assert moved == 2 and len(out) == 4  # the short strut between them is gone
-    assert np.array_equal(out[:, 0], np.repeat(out[:1, 0], 4, axis=0))  # one node
-    assert abs(pattern.wall_distance(out[:1, 0], 0.0)[0]) < 0.25
-    assert np.array_equal(out[:, 1], edges[1:, 1])
+    # Without the zone (as before) the shallow node stays an inner end.
+    plain, _ = attach_edges_to_skin(edges, body, pattern, skin_depth)
+    assert tuple(np.round(edges[0, 0], 6)) in {tuple(p) for p in np.round(plain.reshape(-1, 3), 6)}
 
 
 @pytest.mark.parametrize("surface", ["perforated", "rib_lattice"])
-def test_moving_shallow_nodes_leaves_no_short_strut(meshes, surface: str) -> None:
-    """Moved nodes land on any node within a strut radius: no strut at a moved node is
-    shorter than that (they were down to 0.002 mm), and no new short struts appear."""
+def test_struts_run_no_further_under_the_openings_than_the_raw_lattice(meshes, surface: str) -> None:
+    """No strut the re-aiming keeps or makes runs under an opening, less than a strut
+    radius below the skin's inner face, more than a strut radius further than the raw
+    lattice struts at its inner node, each run on along its own line to where re-aimed
+    struts end in the skin (the raw lattice stops at the skin's inner face; every strut
+    that reaches the skin is carried on into it). Moving shallow nodes onto the ribs
+    instead made bars under the openings (entry 175). Struts the self-supporting fix
+    adds afterwards lean to skin material as before and are not re-aimed here."""
     import voronoi_engine.generate as pipeline
+    from scipy import ndimage
+    from voronoi_engine.skin_attach import ANCHOR_DEPTH, visible_length
 
     captured = {}
-    original = pipeline.snap_shallow_nodes
+    originals = (pipeline.interior_edges, pipeline.attach_edges_to_skin, pipeline._skin_field,
+                 pipeline.make_self_supporting)
 
-    def spy(edges, *args, **kwargs):
-        out, moved = original(edges, *args, **kwargs)
-        captured.update(before=edges, after=out, moved=moved, radius=kwargs["strut_radius"])
-        return out, moved
+    def raw(*args, **kwargs):
+        captured["raw"] = originals[0](*args, **kwargs)
+        return captured["raw"]
 
-    pipeline.snap_shallow_nodes = spy
+    def attach(edges, body, *args, **kwargs):
+        out = originals[1](edges, body, *args, **kwargs)
+        captured.update(attached=out[0], body=body)
+        return out
+
+    def skin(*args, **kwargs):
+        out = originals[2](*args, **kwargs)
+        captured["skin"] = out[0]
+        return out
+
+    def supports(edges, *args, **kwargs):  # the struts as laid out for the skin
+        captured["attached"] = edges
+        return originals[3](edges, *args, **kwargs)
+
+    (pipeline.interior_edges, pipeline.attach_edges_to_skin, pipeline._skin_field,
+     pipeline.make_self_supporting) = raw, attach, skin, supports
     try:
-        result = generate(meshes["cube_50"], Settings(surface_style=surface), "preview")
+        # Thick struts (as on the user's part) are where moved nodes made bars.
+        settings = Settings(surface_style=surface, strut_diameter=4.0)
+        result = generate(meshes["cube_50"], settings, "preview")
     finally:
-        pipeline.snap_shallow_nodes = original
-    before, after, r = captured["before"], captured["after"], captured["radius"]
-    assert result.valid and captured["moved"] > 0
-    old = {tuple(p) for p in np.round(before.reshape(-1, 3), 5)}
-    new_end = np.array([tuple(p) not in old for p in np.round(after.reshape(-1, 3), 5)]).reshape(-1, 2)
-    length = np.linalg.norm(after[:, 1] - after[:, 0], axis=1)
-    assert new_end.any() and length[new_end.any(axis=1)].min() >= r - 1e-6
-    short = lambda e: int((np.linalg.norm(e[:, 1] - e[:, 0], axis=1) < 0.5).sum())  # noqa: E731
-    assert short(after) <= short(before)
+        (pipeline.interior_edges, pipeline.attach_edges_to_skin, pipeline._skin_field,
+         pipeline.make_self_supporting) = originals
+    assert result.valid
+    body, r = captured["body"], settings.strut_diameter / 2
+    depth = settings.rib_width if surface == "rib_lattice" else settings.shell_thickness
+    skin_depth = lambda p: np.full(len(p), depth)  # noqa: E731
+    skin_value = lambda p: ndimage.map_coordinates(  # noqa: E731
+        captured["skin"], body.grid.to_index(p).T, order=1, mode="nearest")
+
+    def seen(start, end) -> float:
+        return visible_length(start, end, body, skin_depth, skin_value, r)
+
+    def carried_on(node, other):
+        """The raw strut from `node`, run on along its line to the anchor depth."""
+        step = (other - node) / np.linalg.norm(other - node) * (0.25 * body.grid.h)
+        point = other
+        for _ in range(int(4 * depth / (0.25 * body.grid.h)) + 1):
+            if -body.sample(point[None])[0] <= ANCHOR_DEPTH * depth:
+                break
+            point = point + step
+        return point
+
+    raw_seen: dict[tuple, float] = {}
+    for e in captured["raw"]:
+        for node, other in ((e[0], e[1]), (e[1], e[0])):
+            key = tuple(np.round(node, 4))
+            raw_seen[key] = max(raw_seen.get(key, 0.0), seen(node, carried_on(node, other)))
+    grew = [seen(*e) - max(raw_seen.get(tuple(p), 0.0) for p in np.round(e, 4))
+            for e in captured["attached"]]
+    assert max(grew) <= r
 
 
 @pytest.mark.parametrize("name", MODELS)

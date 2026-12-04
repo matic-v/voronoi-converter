@@ -114,11 +114,13 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   Where several struts meet, the node grows only slowly with their number: by about a third of
   the blend radius for four struts and half of it for seventeen (two struts are filleted as
   before). Struts that reach an open skin (styles A, B)
-  are aimed at the nearest rib or wall between holes; struts from one node that would land on
-  the same spot are drawn once, not on top of each other. A strut node that would lie just
-  under an opening (within a strut radius plus the blend radius of the skin's inner face), where
-  it would show through the hole as a knob, is moved onto the nearest rib or wall, with its struts
-  (nodes closer than a strut radius move together, as one).
+  are aimed at a rib or wall between holes: of the walls round the spot where the strut reaches
+  the skin, the one it reaches with the least length showing through the openings; struts from
+  one node that would land on the same spot are drawn once, not on top of each other, and
+  struts of different nodes that would land side by side meet at one point. Under an opening
+  the skin counts as deeper by a strut radius plus the blend radius, so no strut node lies just
+  under a hole, where it would show as a knob: a strut into that zone is aimed at a wall from
+  its deeper node, and a strut wholly in it is left out.
 - **Thin walls** (automatic): where the part is barely thicker than the skin on both sides, the
   skins of the two sides would leave a gap in the middle too narrow for the voxel grid (it comes
   out as a torn, ragged rim). Gaps up to 2 voxels on each side of the middle are closed (the
