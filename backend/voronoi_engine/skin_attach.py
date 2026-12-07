@@ -290,12 +290,18 @@ def _join_anchors(inner: np.ndarray, anchor: np.ndarray, spacing: float,
     out = anchor.copy()
     stays = np.ones(len(anchor), dtype=bool)
     tree = cKDTree(anchor)
-    own = None if seen is None else seen(inner, anchor)  # all at once
+    close = [sorted(j for j in tree.query_ball_point(anchor[i], spacing) if j < i)
+             for i in range(len(anchor))]
+    if seen is not None:  # every possible move measured at once, with the struts as they are
+        pairs = [(i, j) for i in range(len(anchor)) for j in close[i]]
+        own = seen(inner, anchor)
+        moved = dict(zip(pairs, seen(inner[[i for i, _ in pairs]], anchor[[j for _, j in pairs]])
+                         if pairs else []))
     for i in range(len(anchor)):
-        near = [j for j in tree.query_ball_point(anchor[i], spacing) if j < i and stays[j]]
+        near = [j for j in close[i] if stays[j]]
         if near:
             j = min(near, key=lambda j: (float(np.linalg.norm(anchor[j] - anchor[i])), j))
-            if seen is not None and seen(inner[i:i + 1], anchor[j][None])[0] > own[i]:
+            if seen is not None and moved[(i, j)] > own[i]:
                 continue
             out[i], stays[i] = anchor[j], False
     return out
