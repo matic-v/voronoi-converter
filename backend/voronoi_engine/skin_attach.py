@@ -170,7 +170,7 @@ def attach_edges_to_skin(edges: np.ndarray, body: BodyField, pattern: SurfacePat
     seen = None
     if skin_value is not None and strut_radius > 0:
         def seen(start, end):
-            return visible_length(start, end, body, skin_depth, skin_value, strut_radius)
+            return visible_lengths(start, end, body, skin_depth, skin_value, strut_radius)
     anchor = _join_anchors(inner, anchor, spacing, seen)
     attached = np.stack([inner, anchor], axis=1)
     # A strut from a node to an anchor it was joined onto twice is kept once.
@@ -268,13 +268,14 @@ def _best_anchors(inner, entry, outer, body, pattern, skin_depth, skin_value,
                                               strut_radius)
     candidates = np.concatenate([candidates, straight[None]])
     valid = np.concatenate([valid, straight_ok[None]])
-    best = candidates[0].copy()
-    for i in range(len(inner)):
-        choices = [j for j in range(len(candidates)) if valid[j, i]]
-        seen = [visible_length(inner[i], candidates[j, i], body, skin_depth, skin_value,
-                               strut_radius) for j in choices]
-        best[i] = candidates[choices[int(np.argmin(seen))], i]
-    return best
+    # All (candidate, strut) pairs in one batch; invalid ones never win.
+    pair = np.argwhere(valid)
+    seen = np.full(valid.shape, np.inf)
+    seen[pair[:, 0], pair[:, 1]] = visible_lengths(
+        inner[pair[:, 1]], candidates[pair[:, 0], pair[:, 1]], body, skin_depth, skin_value,
+        strut_radius)
+    choice = np.argmin(seen, axis=0)  # the first (the nearest wall) on a tie
+    return candidates[choice, np.arange(len(inner))]
 
 
 def _join_anchors(inner: np.ndarray, anchor: np.ndarray, spacing: float,
@@ -282,18 +283,19 @@ def _join_anchors(inner: np.ndarray, anchor: np.ndarray, spacing: float,
     """Each anchor within `spacing` of an anchor before it in the list that kept its own
     place is moved onto the nearest of those (the earlier one on a tie): struts of
     different nodes then meet at one point of the wall instead of side by side. With
-    `seen(start, end)` (the length in view), a move that would bring more of the strut
+    `seen(starts, ends)` (the lengths in view), a move that would bring more of the strut
     into view is not made: joining must not undo the choice of the wall."""
     if spacing <= 0 or len(anchor) < 2:
         return anchor
     out = anchor.copy()
     stays = np.ones(len(anchor), dtype=bool)
     tree = cKDTree(anchor)
+    own = None if seen is None else seen(inner, anchor)  # all at once
     for i in range(len(anchor)):
         near = [j for j in tree.query_ball_point(anchor[i], spacing) if j < i and stays[j]]
         if near:
             j = min(near, key=lambda j: (float(np.linalg.norm(anchor[j] - anchor[i])), j))
-            if seen is not None and seen(inner[i], anchor[j]) > seen(inner[i], anchor[i]):
+            if seen is not None and seen(inner[i:i + 1], anchor[j][None])[0] > own[i]:
                 continue
             out[i], stays[i] = anchor[j], False
     return out
@@ -303,15 +305,36 @@ def visible_length(start, end, body, skin_depth, skin_value, strut_radius: float
     """Length of a strut (away from its ends: within a strut radius of an end it lies in
     whatever it ends on) that runs under an opening less than a strut radius below the
     skin's inner face, sampled every strut radius: the part seen through the holes."""
-    length = float(np.linalg.norm(end - start))
-    if length <= 2.0 * strut_radius:
-        return 0.0
-    count = max(3, int(np.ceil(length / strut_radius)) + 1)
-    t = np.linspace(strut_radius / length, 1.0 - strut_radius / length, count)
-    points = start + (end - start) * t[:, None]
+    return float(visible_lengths(np.asarray(start)[None], np.asarray(end)[None], body,
+                                 skin_depth, skin_value, strut_radius)[0])
+
+
+def visible_lengths(starts, ends, body, skin_depth, skin_value, strut_radius: float) -> np.ndarray:
+    """`visible_length` of many struts at once: their samples go through the surface
+    queries in one batch (a query per strut took most of a preview's time). Each strut's
+    samples and sum are formed exactly as for one strut, so the values do not change."""
+    out = np.zeros(len(starts))
+    ids, pieces, owner, counts, lengths = [], [], [], [], []
+    for i in range(len(starts)):
+        length = float(np.linalg.norm(ends[i] - starts[i]))
+        if length <= 2.0 * strut_radius:
+            continue
+        count = max(3, int(np.ceil(length / strut_radius)) + 1)
+        t = np.linspace(strut_radius / length, 1.0 - strut_radius / length, count)
+        pieces.append(starts[i] + (ends[i] - starts[i]) * t[:, None])
+        owner.append(np.full(count, i))
+        ids.append(i)
+        counts.append(count)
+        lengths.append(length)
+    if not pieces:
+        return out
+    points, owner = np.concatenate(pieces), np.concatenate(owner)
     depth = -body.surface.signed_distance(points, k=6)
     shallow = depth < skin_depth(points) + strut_radius
-    seen = np.zeros(count, dtype=bool)
+    seen = np.zeros(len(points), dtype=bool)
     if shallow.any():
         seen[shallow] = _under_opening(points[shallow], body, skin_depth, skin_value)
-    return float(seen.sum()) * (length - 2.0 * strut_radius) / (count - 1)
+    number = np.bincount(owner[seen], minlength=len(starts))
+    for i, count, length in zip(ids, counts, lengths):
+        out[i] = float(number[i]) * (length - 2.0 * strut_radius) / (count - 1)
+    return out
