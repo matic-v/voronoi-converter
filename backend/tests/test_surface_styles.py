@@ -15,6 +15,7 @@ from voronoi_engine.generate import generate
 from voronoi_engine.grid import Grid
 from voronoi_engine.lattice import poisson_seeds
 from voronoi_engine.mesh_io import LoadedMesh, load_stl
+from voronoi_engine.printability import MIN_FEATURE_NOZZLES
 from voronoi_engine.settings import INVALID_COMBINATIONS, Settings
 from voronoi_engine.surface import SurfaceIndex
 from voronoi_engine.surface_pattern import SurfacePattern, surface_seeds
@@ -431,3 +432,20 @@ def test_struts_do_not_show_on_the_recess_floors(meshes) -> None:
     wall = captured["field"].pattern.wall_distance(result.vertices, 0.0)
     inside_cell = wall > 0.5 * 2.0 + 0.6 + 0.5  # half rib + edge rounding margin + blend
     assert not (inside_cell & (depth > 0.05) & (depth < 0.8 - 0.1)).any()
+
+
+def test_a_narrow_gap_in_a_thin_wall_is_opened_and_reported() -> None:
+    """A 5 mm plate with 2 mm skins leaves a 1 mm gap between them, too narrow for the
+    final grid: an open skin is made shallower there (never under the printable minimum
+    of 3 nozzle widths) and says so; a closed skin (embossed) closes the gap as before."""
+    plate = load_stl(test_models.to_binary_stl(test_models._place(trimesh.creation.box((60, 60, 5)))),
+                     "plate.stl")
+    for surface in ("perforated", "rib_lattice"):
+        result = generate(plate, Settings(surface_style=surface), "final")
+        thinned = [w for w in result.warnings if "skin was made thinner than set" in w]
+        assert len(thinned) == 1 and "in 1 thin wall area," in thinned[0]
+        assert "by up to 0.75 mm (1.25 mm instead of 2.00 mm" in thinned[0]
+        assert 1.25 >= MIN_FEATURE_NOZZLES * Settings().nozzle_diameter
+        assert solid_bodies(as_trimesh(result)) == 1
+    closed = generate(plate, Settings(surface_style="embossed"), "final")
+    assert not any("thinner than set" in w for w in closed.warnings)

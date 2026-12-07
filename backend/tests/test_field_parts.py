@@ -18,7 +18,7 @@ from voronoi_engine.meshing import _flip_bridging_edges
 from voronoi_engine.strut_field import _nodes_near, make_evaluator, sample_segments, strut_field
 from voronoi_engine.supports import _drop
 from voronoi_engine.surface import SurfaceIndex
-from voronoi_engine.thin_core import FILL_VOXELS, extra_depth, sample_extra
+from voronoi_engine.thin_core import FILL_VOXELS, OPEN_VOXELS, extra_depth, sample_extra
 
 
 def body_of(mesh: trimesh.Trimesh, h: float, depth: float = 0.0) -> BodyField:
@@ -135,6 +135,67 @@ def test_extra_depth_does_not_spread_into_a_wall_whose_skins_already_meet() -> N
     for z in (0.0, 0.05, 2.95, 3.0):
         faces = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, z)])
         assert sample_extra(extra, body.grid, faces).max() <= 1.5 + H - DEPTH + 0.02
+
+
+def test_an_open_skin_opens_a_narrow_gap_instead_of_closing_it() -> None:
+    # 5 mm plate, 2 mm skins: the 0.5 mm half-gap (1 voxel) is too narrow to draw. With
+    # the skin allowed to be 0.8 mm shallower it is opened to OPEN_VOXELS instead.
+    body = body_of(box(40, 40, 5), H, depth=DEPTH + 2 * H + FILL_VOXELS * H)
+    extra = extra_depth(body, DEPTH, 2 * H, max_thinning=0.8)
+    _, p = nodes_where(body, np.ones(body.grid.shape, dtype=bool))
+    middle = (np.abs(p[:, 0]) < 10) & (np.abs(p[:, 1]) < 10) & (body.sdf.reshape(-1) < 0)
+    e = extra.reshape(-1)[middle]
+    assert e.min() == pytest.approx(-0.75, abs=1e-6) and e.max() <= 0.0  # 1.25 mm skins
+    left = 2.5 - (DEPTH + e.min())  # half of the gap that is left
+    assert left >= OPEN_VOXELS * H - 1e-6
+    # Where the skins' inner faces now lie (the exact field interpolates it there): the same.
+    x, y = np.meshgrid(np.linspace(-5.0, 5.0, 11), np.linspace(-5.0, 5.0, 11))
+    for z in (1.25, 3.75):
+        faces = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, z)])
+        assert sample_extra(extra, body.grid, faces) == pytest.approx(-0.75, abs=1e-6)
+    # Too little room to open it (0.2 mm allowed, 0.75 needed): closed as before, and
+    # never more than 0.2 mm shallower anywhere (along the plate's edges, where the paths
+    # run along the plate and find no far side, the blurred opening may reach a little).
+    small = extra_depth(body, DEPTH, 2 * H, max_thinning=0.2)
+    closed = extra_depth(body, DEPTH, 2 * H)
+    assert np.array_equal(small.reshape(-1)[middle], closed.reshape(-1)[middle])
+    assert small.min() >= -0.2 - 1e-6
+
+
+def test_an_open_skin_keeps_closing_where_the_skins_meet() -> None:
+    # The stepped plate of the test above: 5 mm for x > 0 (now opened), 3 mm for x < 0
+    # (the skins overlap). The opening must not spread into the 3 mm part: there the skin
+    # stays as it is without opening.
+    profile = np.array([(-20.0, 0.0), (20.0, 0.0), (20.0, 5.0), (0.0, 5.0), (0.0, 3.0), (-20.0, 3.0)])
+    body, closed = extra_for(test_models._place(test_models._extrude_profile_xz(profile, 30.0)))
+    opened = extra_depth(body, DEPTH, 2 * H, max_thinning=0.8)
+    _, p = nodes_where(body, np.ones(body.grid.shape, dtype=bool))
+    middle = (body.sdf.reshape(-1) < 0) & (np.abs(p[:, 1]) < 10.0)
+    thick = middle & (p[:, 0] > 2.0) & (p[:, 0] < 12.0)
+    thin = middle & (p[:, 0] < -0.3) & (p[:, 0] > -12.0)
+    assert opened.reshape(-1)[thick].min() < -0.5
+    assert np.array_equal(opened.reshape(-1)[thin], closed.reshape(-1)[thin])
+    x, y = np.meshgrid(np.linspace(-3.0, -0.3, 28), np.linspace(-5.0, 5.0, 11))
+    for z in (0.0, 0.05, 2.95, 3.0):
+        faces = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, z)])
+        assert sample_extra(opened, body.grid, faces).min() >= -0.02
+
+
+def test_an_opened_skin_fades_out_before_a_closed_wall() -> None:
+    """The opening was cut off at the last node before a closed wall (and switched to the
+    closing next to it): its inner face, where it shows, came out as a staircase (0.36 mm
+    from one sample to the next, 0.25 mm apart, on the stepped plate). It now fades out
+    over a few voxels, on both faces of the opened part."""
+    profile = np.array([(-20.0, 0.0), (20.0, 0.0), (20.0, 5.0), (0.0, 5.0), (0.0, 3.0), (-20.0, 3.0)])
+    body, _ = extra_for(test_models._place(test_models._extrude_profile_xz(profile, 30.0)))
+    opened = extra_depth(body, DEPTH, 2 * H, max_thinning=0.8)
+    x = np.arange(-2.0, 12.0, 0.25)
+    for z in (1.25, 3.75):  # the opened skins' inner faces
+        for y in (-5.0, 0.0, 5.0):
+            p = np.column_stack([x, np.full_like(x, y), np.full_like(x, z)])
+            along = sample_extra(opened, body.grid, p)
+            assert along[-10:] == pytest.approx(-0.75, abs=1e-6)  # fully opened further on
+            assert np.abs(np.diff(along)).max() <= 0.2
 
 
 # --- gap_fill.narrow_gaps ----------------------------------------------------------------

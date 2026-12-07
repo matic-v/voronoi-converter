@@ -30,12 +30,19 @@ CLOSE_VOXELS = 2.0  # gaps up to this many voxels (on each side of the middle) a
 OPEN_VOXELS = 2.5  # gaps from this many voxels on are left as they are
 FILL_VOXELS = OPEN_VOXELS + 1.0  # the most the skin is made deeper
 SPREAD_VOXELS = 2  # the extra depth also applies this many grid nodes around
+OPEN_BLUR_VOXELS = 1.0  # Gaussian sigma of the opening depth (smooth inner face in the gap)
+OPEN_EASE_VOXELS = 2  # the opening fades to nothing over this many voxels before a closed wall
 
 
-def extra_depth(body, depth, margin: float) -> np.ndarray | None:
-    """Extra skin depth per grid node (float32 grid), or None where nothing is thin.
+def extra_depth(body, depth, margin: float, max_thinning=None) -> np.ndarray | None:
+    """Extra skin depth per grid node (float32 grid), or None where nothing changes.
     `depth` is a number or a grid of skin depths; `margin` is how far beyond the inner
-    face the skin is still evaluated (rounding)."""
+    face the skin is still evaluated (rounding).
+
+    With `max_thinning` (a number or a grid: how much shallower the skin may be made)
+    narrow gaps are opened instead of closed where that is enough: the value is then
+    negative, the skin is made shallower until the gap is OPEN_VOXELS voxels wide. Gaps
+    that would need more, and walls whose skins meet, are closed as before."""
     d, grid, h = body.sdf, body.grid, body.grid.h
     fill = OPEN_VOXELS * h
     depth_grid = np.broadcast_to(np.asarray(depth, dtype=np.float32), d.shape)
@@ -43,25 +50,17 @@ def extra_depth(body, depth, margin: float) -> np.ndarray | None:
     index = np.nonzero(near)
     if len(index[0]) == 0:
         return None
+    thinning_grid = None if max_thinning is None else np.broadcast_to(
+        np.asarray(max_thinning, dtype=np.float32), d.shape)
     half = _half_thickness(body, index, depth_grid[index].astype(np.float64) + fill)
-    thin = np.isfinite(half)
-    gap = np.where(thin, half - depth_grid[index], 0.0)
-    # Half-width of the gap that is left: overlapping by a voxel (closed) up to CLOSE
-    # voxels, the full gap from OPEN voxels on, steeply in between so that the narrow tip
-    # of a closing gap covers as little of the part as possible.
-    close, open_ = CLOSE_VOXELS * h, OPEN_VOXELS * h
-    left = np.clip(-h + (gap - close) * (open_ + h) / (open_ - close), -h, gap)
-    extra = np.where(thin, np.clip(gap - left, 0.0, None), 0.0).astype(np.float32)
-    if not (extra > 0).any():
+    closing, thinning = _change(half, depth_grid[index], None if thinning_grid is None
+                                else thinning_grid[index], h)
+    if not ((closing > 0).any() or (thinning > 0).any()):
         return None
-    out = np.zeros(d.shape, dtype=np.float32)
-    out[index] = extra
     # A point a little closer to a side face than to the wall's faces looks along the wall
-    # and misses it, leaving a strip of gap along the wall's side; spreading the extra
-    # depth by SPREAD_VOXELS closes that strip. Thick parts have nothing to spread.
-    spread = ndimage.maximum_filter(out, size=2 * SPREAD_VOXELS + 1)
-    del out
-    # The spread must not make the skin deeper than its own wall allows: a node whose ray
+    # and misses it, leaving a strip of gap along the wall's side; spreading the change
+    # by SPREAD_VOXELS closes (or opens) that strip. Thick parts have nothing to spread.
+    # The spread must not deepen the skin more than its own wall allows: a node whose ray
     # finds the far side gets at most what a closed gap there would get (the middle of the
     # wall plus the one-voxel overlap; this never lowers a node's own value). Without this
     # cap, extra depth spread from a thicker wall nearby into a wall whose skins already
@@ -69,22 +68,106 @@ def extra_depth(body, depth, margin: float) -> np.ndarray | None:
     # the openings in blocks of the filter's size: torn, stepped patches next to kept-edge
     # strips on the user's part (hase). Every inside node the spread reaches is measured,
     # also those outside the band above. Nodes outside the part matter too, because the
-    # extra depth is interpolated (sample_extra) at the surface: each gets the smallest
-    # cap of the inside nodes around it.
+    # extra depth is interpolated (sample_extra) at the surface: each gets the smallest cap
+    # of the inside nodes around it.
+    # Opening is not spread with the maximum filter (its plateaus showed as terraces on
+    # the opened inner face) but only blurred (OPEN_BLUR_VOXELS): the skin's inner
+    # face is where it shows, in the opened gap, and the measured wall thickness varies
+    # from node to node by a fraction of a voxel (the ray is marched in half voxels); so
+    # unblurred it left single nodes of material in the gap and a rough face. It is
+    # capped by how much the skin may be made shallower, and to nothing at nodes whose own
+    # gap is closed or whose skins meet (the walls entry 172 is about).
     inside = d < 0
-    reached = (spread > 0) & inside
-    reached[index] = False
-    more = np.nonzero(reached)
-    del reached
-    cap = np.full(d.shape, np.inf, dtype=np.float32)
-    for idx, hv in ((index, half), (more, _half_thickness(body, more, depth_grid[more].astype(np.float64) + fill))):
-        cap[idx] = np.where(np.isfinite(hv), np.clip(hv + h - depth_grid[idx], 0.0, None), np.inf)
-    del more
-    outside_cap = ndimage.minimum_filter(np.where(inside, cap, np.float32(np.inf)), size=3)
-    cap = np.where(inside, cap, outside_cap)
-    del outside_cap, inside
-    np.minimum(spread, cap, out=spread)
-    return spread if (spread > 0).any() else None
+    out = None
+    for values, kind in ((closing, "close"), (thinning, "open")):
+        if not (values > 0).any():
+            continue
+        grid_values = np.zeros(d.shape, dtype=np.float32)
+        grid_values[index] = values
+        if kind == "open":
+            # Averaged over the measured nodes only (normalised blur): the nodes outside the
+            # band were not measured and must not pull the opening towards nothing.
+            measured = np.zeros(d.shape, dtype=np.float32)
+            measured[index] = 1.0
+            weight = ndimage.gaussian_filter(measured, OPEN_BLUR_VOXELS, truncate=2.0)
+            spread = ndimage.gaussian_filter(grid_values, OPEN_BLUR_VOXELS, truncate=2.0)
+            np.divide(spread, weight, out=spread, where=weight > 1e-3)
+            spread[weight <= 1e-3] = 0.0
+            del measured, weight
+        else:
+            spread = ndimage.maximum_filter(grid_values, size=2 * SPREAD_VOXELS + 1)
+        del grid_values
+        reached = (spread > 0) & inside
+        reached[index] = False
+        more = np.nonzero(reached)
+        del reached
+        cap = np.full(d.shape, np.inf, dtype=np.float32)
+        shut = np.zeros(d.shape, dtype=bool) if kind == "open" else None
+        for idx, hv in ((index, half), (more, None)):
+            if len(idx[0]) == 0:
+                continue
+            if hv is None:
+                hv = _half_thickness(body, idx, depth_grid[idx].astype(np.float64) + fill)
+            if kind == "close":
+                cap[idx] = np.where(np.isfinite(hv), np.clip(hv + h - depth_grid[idx], 0.0, None),
+                                    np.inf)
+            else:
+                _, own_open = _change(hv, depth_grid[idx], thinning_grid[idx], h)
+                gap = np.where(np.isfinite(hv), hv - depth_grid[idx], np.inf)
+                closed = (own_open == 0) & (gap < OPEN_VOXELS * h)  # closed, or skins meet
+                cap[idx] = np.where(closed, 0.0, thinning_grid[idx])
+                shut[tuple(i[closed] for i in idx)] = True
+        del more
+        if kind == "open":  # never more than the skin may be made shallower
+            np.minimum(cap, np.where(inside, np.inf, thinning_grid), out=cap)
+        outside_cap = ndimage.minimum_filter(np.where(inside, cap, np.float32(np.inf)), size=3)
+        cap = np.where(inside, cap, outside_cap)
+        del outside_cap
+        np.minimum(spread, cap, out=spread)
+        if kind == "open":
+            # Ease the opening to nothing over a few voxels before a closed wall instead of
+            # cutting it off at the last node: the cut left a staircase in the inner face
+            # (the exact shape itself, meshed at 0.12 mm, had the steps).
+            if out is not None:  # where the closing reaches (spread), nothing opens either
+                shut |= out > 0
+            near_shut = ndimage.binary_dilation(shut, iterations=OPEN_EASE_VOXELS)
+            ease = ndimage.gaussian_filter(near_shut.astype(np.float32), OPEN_BLUR_VOXELS,
+                                           truncate=OPEN_EASE_VOXELS / OPEN_BLUR_VOXELS)
+            spread *= np.clip(1.0 - ease, 0.0, 1.0)
+            del near_shut, ease, shut
+            np.negative(spread, out=spread, where=spread > 0)  # (no -0 where nothing opens)
+        if out is None:
+            out = spread
+        else:  # where the two spreads overlap, closing wins: no narrow gap is left between
+            out = np.where(out > 0, out, spread)
+        del spread, cap
+    return out if out is not None and (out != 0).any() else None
+
+
+def _change(half: np.ndarray, depth: np.ndarray, max_thinning, h: float):
+    """(closing, thinning) at nodes with half wall thickness `half` (inf: not thin) and
+    skin depth `depth`: how much deeper the skin is made to close the gap in the middle,
+    or how much shallower to open it (only with `max_thinning`, and never more)."""
+    thin = np.isfinite(half)
+    gap = np.where(thin, half - depth, 0.0)
+    # Half-width of the gap that is left: overlapping by a voxel (closed) up to CLOSE
+    # voxels, the full gap from OPEN voxels on, steeply in between so that the narrow tip
+    # of a closing gap covers as little of the part as possible.
+    close, open_ = CLOSE_VOXELS * h, OPEN_VOXELS * h
+    left = np.clip(-h + (gap - close) * (open_ + h) / (open_ - close), -h, gap)
+    if max_thinning is not None:
+        # Opened instead where the skin may be made shallow enough to leave OPEN voxels:
+        # from `opens` on, and not where the skins meet (gap up to half a voxel stays
+        # closed). Below it, steeply back to closed over half a voxel, as above.
+        opens = np.maximum(open_ - max_thinning, 0.5 * h)
+        ramp = np.clip(-h + (gap - (opens - 0.5 * h)) * (open_ + h) / (0.5 * h), -h, open_)
+        use = thin & (max_thinning > 0) & (gap > opens - 0.5 * h) & (gap < open_)
+        left = np.where(use, ramp, left)
+    change = np.where(thin, gap - left, 0.0)
+    if max_thinning is not None:  # the ramp may ask a little more: never past the limit
+        change = np.maximum(change, -np.clip(max_thinning, 0.0, None))
+    return (np.clip(change, 0.0, None).astype(np.float32),
+            np.clip(-change, 0.0, None).astype(np.float32))
 
 
 def _half_thickness(body, index, limit: np.ndarray) -> np.ndarray:

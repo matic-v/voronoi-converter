@@ -124,7 +124,13 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
 - **Thin walls** (automatic): where the part is barely thicker than the skin on both sides, the
   skins of the two sides would leave a gap in the middle too narrow for the voxel grid (it comes
   out as a torn, ragged rim). Gaps up to 2 voxels on each side of the middle are closed (the
-  material there is solid through), and the skin opens again over half a voxel more.
+  material there is solid through), and the skin opens again over half a voxel more. With a
+  perforated or rib-lattice skin (where that gap shows through the openings) such a gap is
+  opened instead where the skin can be made shallow enough to leave 2.5 voxels on each side of the middle: the skin
+  there becomes thinner, by at most 40 % of its depth and never under 3 nozzle widths, fading
+  back to the set depth over a few voxels. Walls whose skins already meet, and gaps that would
+  need more thinning, are closed as before. A warning says in how many places the skin was
+  made thinner, by how much at most, and where.
 - **Narrow gaps** (automatic, final only): gaps in the material narrower than about two voxels
   (for example between an edge strip and the next rib) are filled, for the same reason.
 - **Keep edges (drawn by struts):** after loading, the edges of the model are drawn in blue:

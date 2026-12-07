@@ -29,10 +29,11 @@ from .edge_members import (blend_used, edge_distance, edge_rounding_range, membe
 from .exact_field import ExactField
 from .settings import SMOOTHING_LEVELS, Settings
 from .smoothing import MAX_TRIANGLES, allowed_levels, max_triangles, smooth
-from .skin_attach import ZONE_FRACTION, attach_edges_to_skin
+from .skin_attach import ANCHOR_DEPTH, ZONE_FRACTION, attach_edges_to_skin
 from .supports import make_self_supporting
 from . import gap_fill
 from .thin_core import FILL_VOXELS, extra_depth, sample_extra
+from .printability import MIN_FEATURE_NOZZLES
 from .strut_field import make_evaluator, smooth_max, smooth_min, strut_field, strut_margin
 from .surface_pattern import (SurfacePattern, pointed_tops, prepare_pointed_tops,
                               surface_seeds)
@@ -162,8 +163,11 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
         skin_depth = np.float32(nominal) * thickness_scale
         if not (surface == "solid" and interior == "solid"):
             body.ensure_depth(nominal * thickest + blend + 2 * h + rounding_wide + FILL_VOXELS * h)
-            if interior != "solid":  # close gaps between the skins of thin walls
-                extra = extra_depth(body, skin_depth, rounding_wide + 2 * h)
+            if interior != "solid":  # close (or open) gaps between the skins of thin walls
+                extra = extra_depth(body, skin_depth, rounding_wide + 2 * h,
+                                    max_thinning=max_thinning(settings, skin_depth, surface))
+                if extra is not None and extra.min() < -THINNED_REPORT_MM:
+                    warnings.append(_thinned_skin_warning(extra, skin_depth, grid, body))
             skin, pattern, band = _skin_field(surface, settings, body,
                                               skin_depth if extra is None else skin_depth + extra,
                                               thickness_scale, grading,
@@ -222,7 +226,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                 # Deeper where thin walls were closed (thin_core); the skin material itself
                 # is checked with skin_value.
                 skin_depth=None if surface == "none" else float(
-                    nominal * thickest + (0.0 if extra is None else float(extra.max()))),
+                    nominal * thickest + (0.0 if extra is None else max(float(extra.max()), 0.0))),
                 bed_z=lo[2],
                 skin_value=None if skin is None else (
                     lambda points, skin=skin: ndimage.map_coordinates(
@@ -421,6 +425,40 @@ def _clean_up(vertices, faces, body, strength: str, job: Job, warnings: list[str
         return result
     warnings.append("Clean-up was skipped: it would have left mesh defects.")
     return vertices, faces
+
+
+# Thin walls of an open skin (A, B): where the gap between the two sides' skins is too
+# narrow for the grid, the skin may be made shallower to open the gap, but stays at
+# least this fraction of its depth (the struts' anchors lie at ANCHOR_DEPTH of it, so
+# they stay on skin material) and at least the printable minimum (3 x nozzle).
+MIN_THINNED_SKIN = ANCHOR_DEPTH
+THINNED_REPORT_MM = 0.05  # thinner than this is not reported
+
+
+def max_thinning(settings: Settings, skin_depth, surface: str):
+    """How much shallower the skin may be made to open a narrow gap in a thin wall (a
+    number or a grid, like `skin_depth`), or None: only an open skin shows that gap
+    through its openings; a closed one (C, solid) keeps closing it."""
+    if surface not in ("perforated", "rib_lattice"):
+        return None
+    keep = np.maximum(MIN_THINNED_SKIN * skin_depth, MIN_FEATURE_NOZZLES * settings.nozzle_diameter)
+    return np.clip(skin_depth - keep, 0.0, None).astype(np.float32)
+
+
+def _thinned_skin_warning(extra: np.ndarray, skin_depth, grid, body) -> str:
+    """Where and by how much the skin was made thinner than set to open narrow gaps."""
+    thinned = (extra < -THINNED_REPORT_MM) & (body.sdf < 0)
+    box = tuple(slice(i.min(), i.max() + 1) for i in np.nonzero(thinned))  # label only there
+    _, places = ndimage.label(thinned[box], structure=np.ones((3, 3, 3), dtype=bool))
+    worst = np.unravel_index(np.argmin(np.where(thinned, extra, 0.0)), extra.shape)
+    depth = float(np.broadcast_to(skin_depth, extra.shape)[worst])
+    at = grid.points(tuple(np.array([i]) for i in worst))[0]
+    return (f"The skin was made thinner than set in {places} thin wall area"
+            f"{'s' if places != 1 else ''}, by up to {-float(extra[worst]):.2f} mm "
+            f"({depth + float(extra[worst]):.2f} mm instead of {depth:.2f} mm, near "
+            f"x {at[0]:.0f}, y {at[1]:.0f}, z {at[2]:.0f} mm in print orientation): there the "
+            "gap between the skins of the two sides was too narrow to come out clean, so it "
+            "was opened. A thinner skin or a finer quality avoids this.")
 
 
 def _smoothness_reduced_warning(settings: Settings, triangles: int, wanted: int, used: int) -> str:
