@@ -120,7 +120,10 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   struts of different nodes that would land side by side meet at one point. Under an opening
   the skin counts as deeper by a strut radius plus the blend radius, so no strut node lies just
   under a hole, where it would show as a knob: a strut into that zone is aimed at a wall from
-  its deeper node, and a strut wholly in it is left out.
+  its deeper node, and a strut wholly in it is left out. A strut whose end has no other strut
+  and lies below the skin's inner face (a node under a rib left with one strut up to it) holds
+  nothing and would show as a ball in the next opening: it is left out too, back to the nearest
+  joint.
 - **Thin walls** (automatic): where the part is barely thicker than the skin on both sides, the
   skins of the two sides would leave a gap in the middle too narrow for the voxel grid (it comes
   out as a torn, ragged rim). Gaps up to 2 voxels on each side of the middle are closed (the

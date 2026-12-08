@@ -29,7 +29,7 @@ from .edge_members import (blend_used, edge_distance, edge_rounding_range, membe
 from .exact_field import ExactField
 from .settings import SMOOTHING_LEVELS, Settings
 from .smoothing import MAX_TRIANGLES, allowed_levels, max_triangles, smooth
-from .skin_attach import ANCHOR_DEPTH, ZONE_FRACTION, attach_edges_to_skin
+from .skin_attach import ANCHOR_DEPTH, ZONE_FRACTION, attach_edges_to_skin, drop_free_ends
 from .supports import make_self_supporting
 from . import gap_fill
 from .thin_core import FILL_VOXELS, extra_depth, sample_extra
@@ -242,6 +242,14 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                         "No struts are left inside the part once they are made self-supporting. "
                         "Use a smaller interior cell size or add a skin.")
                 warnings.append(_NO_STRUTS_SELF_SUPPORTING)
+        if surface in ("perforated", "rib_lattice") and pattern is not None and len(edges):
+            # A strut end hanging below the skin shows as a knob in an opening (entry 177).
+            def inner_face(points: np.ndarray) -> np.ndarray:
+                return nominal * grading.thickness_scale(points) + sample_extra(extra, grid, points)
+
+            edges, _ = drop_free_ends(edges, body, inner_face)
+            if len(edges) == 0:
+                warnings.append(_NO_STRUTS_LEFT)
         # Radius at both ends of every strut (it tapers linearly when thickness is graded).
         end_radius = radius * grading.thickness_scale(edges.reshape(-1, 3)).reshape(-1, 2)
         evaluator = make_evaluator(edges, end_radius, blend, h)  # None without struts

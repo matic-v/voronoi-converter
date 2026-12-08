@@ -36,6 +36,14 @@ Anchors of different nodes that land within a strut diameter of an anchor alread
 placed are joined to it, so struts from several nodes meet at one point of a rib
 instead of fanning out next to each other, unless that would bring more of the strut
 into view.
+
+What is left can still end in nothing: when the other struts of a node under a rib
+were dropped (in the zone) or kept once, the node keeps a single strut to the wall
+above it, and the node, a little below the skin's inner face, is a ball seen through
+the next opening (a knob on the user's part, entry 177). `drop_free_ends` removes a
+strut whose end has no other strut and lies below the skin's inner face (where it is
+not inside skin material), repeatedly, after the struts are made self-supporting.
+Struts that join skin to skin (across a thin wall) have no such end and stay.
 """
 
 from __future__ import annotations
@@ -178,6 +186,31 @@ def attach_edges_to_skin(edges: np.ndarray, body: BodyField, pattern: SurfacePat
                          return_index=True)
     attached = attached[np.sort(first)]
     return np.concatenate([edges[inner_only], attached]), len(attached)
+
+
+# A strut end counts as inside the skin down to this far below the skin's inner face, in
+# voxels: anchors on a skin thinned to its floor (thin_core) lie on the inner face itself.
+FREE_END_VOXELS = 0.1
+
+
+def drop_free_ends(edges: np.ndarray, body: BodyField, skin_depth) -> tuple[np.ndarray, int]:
+    """Return (edges, number dropped): struts at a node that has no other strut and lies
+    more than FREE_END_VOXELS below the skin's inner face (`skin_depth(points)`, the local
+    depth), repeated until none is left, so a chain hanging from the skin goes back to the
+    nearest joint. Such an end carries nothing and shows as a round knob in an opening."""
+    if len(edges) == 0:
+        return edges, 0
+    nodes, index = np.unique(np.round(edges.reshape(-1, 3), 5), axis=0, return_inverse=True)
+    pair = index.reshape(-1, 2)
+    free = -body.sample(nodes) > skin_depth(nodes) + FREE_END_VOXELS * body.grid.h
+    gone = np.zeros(len(pair), dtype=bool)
+    while True:
+        valence = np.bincount(pair[~gone].reshape(-1), minlength=len(nodes))
+        end = free & (valence == 1)
+        cut = ~gone & (end[pair[:, 0]] | end[pair[:, 1]])
+        if not cut.any():
+            return edges[~gone], int(gone.sum())
+        gone |= cut
 
 
 def _under_opening(points, body, skin_depth, skin_value) -> np.ndarray:

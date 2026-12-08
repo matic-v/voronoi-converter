@@ -484,3 +484,30 @@ def test_the_preview_does_not_predict_the_thinning_of_the_final() -> None:
         final = generate(plate(8.0), Settings(quality=quality), "final")
         assert not any("thinner than set" in w for w in final.warnings)
     assert not any("thinner than set" in w for w in generate(plate(5.0), Settings(), "preview").warnings)
+
+
+def test_a_strut_hanging_from_the_skin_alone_is_removed(meshes) -> None:
+    """A node a little below the skin left with one strut to the wall above it (its other
+    struts dropped in the zone or kept once) is a round knob in the next opening on the
+    user's part (entry 177). Such free ends go, back to the nearest joint; struts joining
+    skin to skin and struts of a joint stay."""
+    from voronoi_engine.skin_attach import FREE_END_VOXELS, drop_free_ends
+
+    mesh = meshes["cube_50"]
+    lo, hi = np.asarray(mesh.info.bounds_min), np.asarray(mesh.info.bounds_max)
+    body = BodyField(mesh.vertices, mesh.faces, Grid.for_bounds(lo, hi, 0.5))
+    body.ensure_depth(12.0)
+    depth = 5.0
+    skin_depth = lambda p: np.full(len(p), depth)  # noqa: E731
+    top = hi[2]
+    at = lambda x, below: np.array([x, 0.0, top - below])  # noqa: E731
+    stub = [[at(-15, 6.5), at(-16, 3.0)]]  # node 1.5 mm below the skin, anchor in the skin
+    chain = [[at(-5, 9.0), at(-5, 6.5)], [at(-5, 6.5), at(-6, 3.0)]]  # two struts, free end
+    across = [[at(5, 3.0), at(5, 3.0) + np.array([0.0, 6.0, -0.2])]]  # skin to skin
+    joint = [[at(15, 12.0), at(15, 3.0)], [at(15, 12.0), at(18, 3.0)]]  # a node below, two anchors
+    edges = np.array(stub + chain + across + joint)
+    out, dropped = drop_free_ends(edges, body, skin_depth)
+    assert dropped == 3 and np.array_equal(out, edges[3:])
+    # Just within FREE_END_VOXELS of the inner face (an anchor on a thinned skin) stays.
+    on_face = np.array([[at(-15, depth + 0.9 * FREE_END_VOXELS * 0.5), at(-16, 3.0)]])
+    assert drop_free_ends(on_face, body, skin_depth)[1] == 0
