@@ -18,7 +18,9 @@ from voronoi_engine.meshing import _flip_bridging_edges
 from voronoi_engine.strut_field import _nodes_near, make_evaluator, sample_segments, strut_field
 from voronoi_engine.supports import _drop
 from voronoi_engine.surface import SurfaceIndex
-from voronoi_engine.thin_core import FILL_VOXELS, OPEN_VOXELS, extra_depth, sample_extra
+from voronoi_engine.generate import max_thinning
+from voronoi_engine.settings import Settings
+from voronoi_engine.thin_core import FILL_VOXELS, OPEN_VOXELS, _change, extra_depth, sample_extra
 
 
 def body_of(mesh: trimesh.Trimesh, h: float, depth: float = 0.0) -> BodyField:
@@ -196,6 +198,39 @@ def test_an_opened_skin_fades_out_before_a_closed_wall() -> None:
             along = sample_extra(opened, body.grid, p)
             assert along[-10:] == pytest.approx(-0.75, abs=1e-6)  # fully opened further on
             assert np.abs(np.diff(along)).max() <= 0.2
+
+
+def test_the_opening_ramp_is_pinned() -> None:
+    """thin_core._change with 5 mm skins at a 0.5 mm voxel and 2 mm allowed: walls whose
+    skins overlap stay closed; from there the opening ramps over half a voxel of gap
+    (passing zero at h/6) and from half a voxel on the gap is opened to OPEN_VOXELS."""
+    h, depth = 0.5, 5.0
+    gaps = np.array([-0.2, 0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.5, 1.0, 1.25, 1.5])
+    closing, thinning = _change(depth + gaps, np.full(len(gaps), depth), np.full(len(gaps), 2.0), h)
+    change = closing - thinning
+    assert change == pytest.approx([0.3, 0.5, 0.2, -0.1, -0.4, -0.7, -1.0, -0.75, -0.25, 0.0, 0.0],
+                                   abs=1e-6)
+    # Without an allowance (closed skins) the same gaps are all closed (up to 2 voxels).
+    closing, thinning = _change(depth + gaps, np.full(len(gaps), depth), None, h)
+    assert (thinning == 0).all() and (closing[:8] > 0).all()
+    # A small allowance (0.2 mm) opens only gaps that need no more (from 1.05 mm on), with
+    # the same half-voxel ramp below; narrower gaps are closed as before.
+    gaps = np.array([0.5, 0.8, 0.9, 1.0, 1.05, 1.1, 1.2])
+    closing, thinning = _change(depth + gaps, np.full(len(gaps), depth), np.full(len(gaps), 0.2), h)
+    assert closing - thinning == pytest.approx([1.0, 1.3, 0.7, 0.1, -0.2, -0.15, -0.05], abs=1e-6)
+
+
+def test_max_thinning_keeps_the_floor() -> None:
+    """At least 0.6 of the depth and at least 3 nozzle widths stay; closed skins get none."""
+    assert max_thinning(Settings(shell_thickness=1.5), np.float32(1.5), "perforated") == \
+        pytest.approx(0.3)  # 3 x 0.4 mm nozzle wins over 0.9 mm
+    assert max_thinning(Settings(), np.float32(5.0), "rib_lattice") == pytest.approx(2.0)
+    graded = np.array([1.0, 2.0, 5.0], dtype=np.float32).reshape(1, 3, 1)  # a graded grid
+    allowed = max_thinning(Settings(), graded, "perforated")
+    assert allowed.shape == graded.shape
+    assert allowed.ravel() == pytest.approx([0.0, 0.8, 2.0])  # 1 mm is under the floor
+    for closed in ("embossed", "solid", "none"):
+        assert max_thinning(Settings(), np.float32(2.0), closed) is None
 
 
 # --- gap_fill.narrow_gaps ----------------------------------------------------------------

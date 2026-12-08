@@ -9,6 +9,7 @@ import pytest
 import trimesh
 from scipy.spatial import cKDTree
 
+import voronoi_engine.generate as pipeline
 from voronoi_engine import test_models
 from voronoi_engine.body_field import BodyField
 from voronoi_engine.generate import generate
@@ -434,18 +435,52 @@ def test_struts_do_not_show_on_the_recess_floors(meshes) -> None:
     assert not (inside_cell & (depth > 0.05) & (depth < 0.8 - 0.1)).any()
 
 
-def test_a_narrow_gap_in_a_thin_wall_is_opened_and_reported() -> None:
+def plate(thickness: float) -> LoadedMesh:
+    box = test_models._place(trimesh.creation.box((60, 60, thickness)))
+    return load_stl(test_models.to_binary_stl(box), "plate.stl")
+
+
+def test_a_narrow_gap_in_a_thin_wall_is_opened_and_reported(monkeypatch) -> None:
     """A 5 mm plate with 2 mm skins leaves a 1 mm gap between them, too narrow for the
     final grid: an open skin is made shallower there (never under the printable minimum
     of 3 nozzle widths) and says so; a closed skin (embossed) closes the gap as before."""
-    plate = load_stl(test_models.to_binary_stl(test_models._place(trimesh.creation.box((60, 60, 5)))),
-                     "plate.stl")
-    for surface in ("perforated", "rib_lattice"):
-        result = generate(plate, Settings(surface_style=surface), "final")
+    extras = []
+    original = pipeline.extra_depth
+
+    def capturing(*args, **kwargs):
+        extras.append(original(*args, **kwargs))
+        return extras[-1]
+
+    monkeypatch.setattr(pipeline, "extra_depth", capturing)
+    # 5 mm plate, 2 mm skins: opened to 2.5 voxels (1.25 mm skins). 4.28 mm plate, 1.5 mm
+    # skins (0.375 mm voxel): only 0.3 mm may go (3 x 0.4 mm nozzle wins over 0.6 x
+    # 1.5 mm), and the ramp below the full opening reaches that floor.
+    for surface, shell, thickness, thinnest in (("perforated", 2.0, 5.0, 1.25),
+                                                ("rib_lattice", 2.0, 5.0, 1.25),
+                                                ("perforated", 1.5, 4.28, 1.2025)):
+        extras.clear()
+        settings = Settings(surface_style=surface, shell_thickness=shell, rib_width=shell)
+        result = generate(plate(thickness), settings, "final")
+        skin = shell + extras[0].min()  # the thinnest skin the grid and exact field use
+        assert skin == pytest.approx(thinnest, abs=1e-4)
+        assert skin >= MIN_FEATURE_NOZZLES * settings.nozzle_diameter - 1e-6
         thinned = [w for w in result.warnings if "skin was made thinner than set" in w]
         assert len(thinned) == 1 and "in 1 thin wall area," in thinned[0]
-        assert "by up to 0.75 mm (1.25 mm instead of 2.00 mm" in thinned[0]
-        assert 1.25 >= MIN_FEATURE_NOZZLES * Settings().nozzle_diameter
+        assert f"({thinnest:.2f} mm instead of {shell:.2f} mm" in thinned[0]
         assert solid_bodies(as_trimesh(result)) == 1
-    closed = generate(plate, Settings(surface_style="embossed"), "final")
+    closed = generate(plate(5.0), Settings(surface_style="embossed"), "final")
     assert not any("thinner than set" in w for w in closed.warnings)
+
+
+def test_the_preview_does_not_predict_the_thinning_of_the_final() -> None:
+    """The preview's voxel is about twice the final's and does not follow Quality, so it
+    opens other gaps than the final: an 8 mm plate is thinned in the preview only, a
+    5 mm plate in the final only. The preview's warning says that it is the preview's."""
+    for quality in ("normal", "fine"):
+        preview = generate(plate(8.0), Settings(quality=quality), "preview")
+        said = [w for w in preview.warnings if "thinner than set" in w]
+        assert len(said) == 1 and said[0].startswith("In this preview the skin was made thinner")
+        assert "finer quality" not in said[0] and "The final uses a finer grid" in said[0]
+        final = generate(plate(8.0), Settings(quality=quality), "final")
+        assert not any("thinner than set" in w for w in final.warnings)
+    assert not any("thinner than set" in w for w in generate(plate(5.0), Settings(), "preview").warnings)

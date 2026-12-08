@@ -15,8 +15,16 @@ the part is thick there.) With a gap of
 `gap = H - depth` on each side of the middle, gaps up to 2 voxels are closed (the skins
 overlap by a voxel), gaps from 2.5 voxels on are left, and in between the gap opens
 steeply, so the closed and open parts meet without a step and the thin tip of the
-closing gap is as short as possible. The extra depth is stored on the grid and interpolated, so the voxel construction
-and the exact field (smoothing) use the same values.
+closing gap is as short as possible. The extra depth is stored on the grid and
+interpolated, so the voxel construction and the exact field (smoothing) use the same
+values.
+
+In an open skin (perforated, rib lattice) the gap shows through the openings, so where
+the skin may be made shallower (`max_thinning`) a gap is opened instead: the extra depth
+is then negative, just enough to leave OPEN_VOXELS. Walls whose skins overlap (gap <= 0)
+stay closed; from there the opening ramps up over half a voxel of gap, like the closing
+above. The opening is blurred rather than spread with the maximum filter and fades out
+next to closed nodes (see `extra_depth`).
 """
 
 from __future__ import annotations
@@ -31,7 +39,9 @@ OPEN_VOXELS = 2.5  # gaps from this many voxels on are left as they are
 FILL_VOXELS = OPEN_VOXELS + 1.0  # the most the skin is made deeper
 SPREAD_VOXELS = 2  # the extra depth also applies this many grid nodes around
 OPEN_BLUR_VOXELS = 1.0  # Gaussian sigma of the opening depth (smooth inner face in the gap)
-OPEN_EASE_VOXELS = 2  # the opening fades to nothing over this many voxels before a closed wall
+OPEN_EASE_VOXELS = 2  # nodes this close to a closed one do not open; blurred, the opening
+# then grows over about 4 voxels from a closed node (factor 0.05, 0.30, 0.70, 0.95 at 1-4
+# voxels, full from 5)
 
 
 def extra_depth(body, depth, margin: float, max_thinning=None) -> np.ndarray | None:
@@ -157,8 +167,13 @@ def _change(half: np.ndarray, depth: np.ndarray, max_thinning, h: float):
     left = np.clip(-h + (gap - close) * (open_ + h) / (open_ - close), -h, gap)
     if max_thinning is not None:
         # Opened instead where the skin may be made shallow enough to leave OPEN voxels:
-        # from `opens` on, and not where the skins meet (gap up to half a voxel stays
-        # closed). Below it, steeply back to closed over half a voxel, as above.
+        # fully from a gap of `opens` on, and below it steeply back to closed over half a
+        # voxel of gap, as the closing ramp above (CLOSE to OPEN voxels). With an allowance
+        # of 2 voxels or more `opens` is half a voxel: walls whose skins overlap (gap <= 0,
+        # entry 172) stay closed (left = -h); a gap between h/7 and 3h/7 is left at
+        # 0 to 2 voxels on each side, the narrow state the closing avoids (the change
+        # passes zero at h/6; the closing ramp has the same strip, and gap_fill fills its
+        # narrowest part in the final); from half a voxel on the gap is fully opened.
         opens = np.maximum(open_ - max_thinning, 0.5 * h)
         ramp = np.clip(-h + (gap - (opens - 0.5 * h)) * (open_ + h) / (0.5 * h), -h, open_)
         use = thin & (max_thinning > 0) & (gap > opens - 0.5 * h) & (gap < open_)

@@ -116,6 +116,30 @@ def test_exact_field_matches_the_unsmoothed_mesh(cube, settings: Settings) -> No
     assert np.quantile(residual, 0.99) < 0.25 * h
 
 
+@pytest.fixture(scope="module")
+def plate() -> LoadedMesh:
+    """A 5 mm plate: with 2 mm skins the gap in the middle is opened (negative extra)."""
+    box = test_models._place(trimesh.creation.box((40, 40, 5)))
+    return load_stl(test_models.to_binary_stl(box), "plate.stl")
+
+
+@pytest.mark.parametrize("settings", [
+    Settings(smoothness="smooth", surface_style="perforated"),
+    Settings(smoothness="smooth", surface_style="rib_lattice", rib_width=2.0, keep_edges=[0, 3, 7]),
+    Settings(smoothness="smooth", grading_mode="z", grading_strength=50, grading_target="both"),
+])
+def test_exact_field_matches_the_unsmoothed_mesh_where_the_skin_was_thinned(plate, settings) -> None:
+    """The same agreement where thin_core made the skin shallower (its negative extra depth
+    is interpolated by the exact field like the positive one)."""
+    result, field = generate_with_field(plate, settings)
+    assert field.extra is not None and field.extra.min() < -0.1  # graded: -0.15 mm
+    plain = generate(plate, settings.model_copy(update={"smoothness": "off"}), "final")
+    residual = np.abs(field(plain.vertices))
+    h = plain.voxel_mm
+    assert np.median(residual) < 0.03 * h
+    assert np.quantile(residual, 0.99) < 0.25 * h
+
+
 # --- results ------------------------------------------------------------------------
 
 @pytest.mark.parametrize("surface,interior", [("perforated", "struts"), ("rib_lattice", "struts"),

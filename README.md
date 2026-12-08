@@ -128,9 +128,11 @@ Options: `--port 8080`, `--no-browser`, `--test` (run the test suite instead of 
   perforated or rib-lattice skin (where that gap shows through the openings) such a gap is
   opened instead where the skin can be made shallow enough to leave 2.5 voxels on each side of the middle: the skin
   there becomes thinner, by at most 40 % of its depth and never under 3 nozzle widths, fading
-  back to the set depth over a few voxels. Walls whose skins already meet, and gaps that would
-  need more thinning, are closed as before. A warning says in how many places the skin was
-  made thinner, by how much at most, and where.
+  back to the set depth over about 4 voxels next to a closed wall. Walls whose skins already
+  overlap, and gaps that would need more thinning, are closed as before. A warning says in how
+  many places the skin was made thinner, by how much at most, and where. The preview's grid is
+  coarser than the final's, so it may thin other places than the final (or none): its warning
+  says that it is about the preview.
 - **Narrow gaps** (automatic, final only): gaps in the material narrower than about two voxels
   (for example between an edge strip and the next rib) are filled, for the same reason.
 - **Keep edges (drawn by struts):** after loading, the edges of the model are drawn in blue:

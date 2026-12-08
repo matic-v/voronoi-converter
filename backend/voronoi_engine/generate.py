@@ -167,7 +167,7 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                 extra = extra_depth(body, skin_depth, rounding_wide + 2 * h,
                                     max_thinning=max_thinning(settings, skin_depth, surface))
                 if extra is not None and extra.min() < -THINNED_REPORT_MM:
-                    warnings.append(_thinned_skin_warning(extra, skin_depth, grid, body))
+                    warnings.append(_thinned_skin_warning(extra, skin_depth, grid, body, mode))
             skin, pattern, band = _skin_field(surface, settings, body,
                                               skin_depth if extra is None else skin_depth + extra,
                                               thickness_scale, grading,
@@ -429,8 +429,10 @@ def _clean_up(vertices, faces, body, strength: str, job: Job, warnings: list[str
 
 # Thin walls of an open skin (A, B): where the gap between the two sides' skins is too
 # narrow for the grid, the skin may be made shallower to open the gap, but stays at
-# least this fraction of its depth (the struts' anchors lie at ANCHOR_DEPTH of it, so
-# they stay on skin material) and at least the printable minimum (3 x nozzle).
+# least this fraction of its depth and at least the printable minimum (3 x nozzle). The
+# struts' anchors lie at ANCHOR_DEPTH of the set depth: at this floor exactly on the
+# thinned skin's inner face; the struts are cut at half the depth (skin_attach), so they
+# still overlap the skin by 0.1 of its depth and stay joined to it.
 MIN_THINNED_SKIN = ANCHOR_DEPTH
 THINNED_REPORT_MM = 0.05  # thinner than this is not reported
 
@@ -445,20 +447,28 @@ def max_thinning(settings: Settings, skin_depth, surface: str):
     return np.clip(skin_depth - keep, 0.0, None).astype(np.float32)
 
 
-def _thinned_skin_warning(extra: np.ndarray, skin_depth, grid, body) -> str:
-    """Where and by how much the skin was made thinner than set to open narrow gaps."""
+def _thinned_skin_warning(extra: np.ndarray, skin_depth, grid, body, mode: Mode) -> str:
+    """Where and by how much the skin was made thinner than set to open narrow gaps. The
+    preview's voxel is coarser than the final's and does not follow Quality, so which
+    gaps are narrow differs: the preview says so instead of predicting the final."""
     thinned = (extra < -THINNED_REPORT_MM) & (body.sdf < 0)
     box = tuple(slice(i.min(), i.max() + 1) for i in np.nonzero(thinned))  # label only there
     _, places = ndimage.label(thinned[box], structure=np.ones((3, 3, 3), dtype=bool))
     worst = np.unravel_index(np.argmin(np.where(thinned, extra, 0.0)), extra.shape)
     depth = float(np.broadcast_to(skin_depth, extra.shape)[worst])
     at = grid.points(tuple(np.array([i]) for i in worst))[0]
-    return (f"The skin was made thinner than set in {places} thin wall area"
-            f"{'s' if places != 1 else ''}, by up to {-float(extra[worst]):.2f} mm "
-            f"({depth + float(extra[worst]):.2f} mm instead of {depth:.2f} mm, near "
-            f"x {at[0]:.0f}, y {at[1]:.0f}, z {at[2]:.0f} mm in print orientation): there the "
-            "gap between the skins of the two sides was too narrow to come out clean, so it "
-            "was opened. A thinner skin or a finer quality avoids this.")
+    where = (f"in {places} thin wall area{'s' if places != 1 else ''}, by up to "
+             f"{-float(extra[worst]):.2f} mm ({depth + float(extra[worst]):.2f} mm instead of "
+             f"{depth:.2f} mm, near x {at[0]:.0f}, y {at[1]:.0f}, z {at[2]:.0f} mm in print "
+             "orientation)")
+    if mode != "final":
+        return (f"In this preview the skin was made thinner than set {where}: on the "
+                "preview's coarser grid the gap between the skins of the two sides was too "
+                "narrow to come out clean, so it was opened. The final uses a finer grid and "
+                "decides this again; it may thin other places or none.")
+    return (f"The skin was made thinner than set {where}: there the gap between the skins "
+            "of the two sides was too narrow to come out clean, so it was opened. A thinner "
+            "skin or a finer quality avoids this.")
 
 
 def _smoothness_reduced_warning(settings: Settings, triangles: int, wanted: int, used: int) -> str:
