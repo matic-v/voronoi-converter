@@ -511,3 +511,34 @@ def test_a_strut_hanging_from_the_skin_alone_is_removed(meshes) -> None:
     # Just within FREE_END_VOXELS of the inner face (an anchor on a thinned skin) stays.
     on_face = np.array([[at(-15, depth + 0.9 * FREE_END_VOXELS * 0.5), at(-16, 3.0)]])
     assert drop_free_ends(on_face, body, skin_depth)[1] == 0
+
+
+def test_each_face_of_a_thick_wall_gets_its_own_pattern() -> None:
+    """On a 15 mm plate with 20 mm cells the seeds on the far face are often nearer than
+    those on a point's own face; their cell walls cut through the plate and showed on
+    the near face as extra ribs and tiny cells (entry 178). The seeds of such walls are
+    now lifted off their face, so the outer part of the skin lies in cells of its own
+    face. A 50 mm cube is too thick for the far face to matter: its pattern stays
+    exactly as it was."""
+    plate = trimesh.creation.box((120, 120, 15))
+    body = BodyField(plate.vertices, plate.faces, Grid.for_bounds(*plate.bounds, 0.5))
+    seeds = surface_seeds(plate.vertices[plate.faces], 20.0, np.random.default_rng(3))
+    faced, plain = SurfacePattern(seeds, body, 5.0), SurfacePattern(seeds)
+    rng = np.random.default_rng(0)
+    top = np.column_stack([rng.uniform(-40, 40, 4000), rng.uniform(-40, 40, 4000),
+                           np.full(4000, 7.5 - rng.uniform(0.0, 2.0, 4000))])  # outer 2 mm
+    _, index = faced.tree.query(top, k=1)
+    assert (seeds[index, 2] < -7.4).mean() < 0.01  # hardly ever a cell of the bottom face
+    _, before = plain.tree.query(top, k=1)
+    assert (seeds[before, 2] < -7.4).mean() > 0.1  # ...which was often the nearest before
+    assert not np.allclose(faced.wall_distance(top, 1.0), plain.wall_distance(top, 1.0))
+
+    cube = test_models.build("cube_50")
+    body = BodyField(cube.vertices, cube.faces, Grid.for_bounds(*cube.bounds, 0.5))
+    body.ensure_depth(6.0)
+    seeds = surface_seeds(cube.vertices[cube.faces], 10.0, np.random.default_rng(1))
+    lo, hi = cube.bounds
+    p = lo + np.random.default_rng(2).random((20000, 3)) * (hi - lo)
+    p = p[body.sample(p) > -6.0]  # the skin band
+    assert np.array_equal(SurfacePattern(seeds, body, 5.0).wall_distance(p, 1.0),
+                          SurfacePattern(seeds).wall_distance(p, 1.0))

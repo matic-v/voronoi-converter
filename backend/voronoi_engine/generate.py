@@ -576,7 +576,9 @@ def _skin_field(surface: str, settings: Settings, body: BodyField, depth, thickn
         raise GenerationError(
             "The surface cell size is too large for this part: fewer than 4 cells fit on it. "
             "Use a smaller surface cell size.")
-    pattern = SurfacePattern(seeds)
+    nominal = settings.rib_width if surface == "rib_lattice" else settings.shell_thickness
+    free = nominal * float(np.max(thickness_scale))  # the deepest skin
+    pattern = SurfacePattern(seeds, body, free)  # each face of a thick wall its own pattern
     job.report(0.3, "Building the skin")
 
     # The pattern is only needed in the skin band (plus a margin for interpolation and
@@ -592,7 +594,7 @@ def _skin_field(surface: str, settings: Settings, body: BodyField, depth, thickn
     # top there would fill each cell with a solid gable and hide the ribs.
     pointed = settings.pointed_holes and surface == "perforated"
     if pointed:
-        prepare_pointed_tops(pattern, body.surface.closest(pattern.seeds, k=6)[2])
+        prepare_pointed_tops(pattern, body.surface.closest(pattern.on_surface, k=6)[2])
     if surface == "perforated":
         # Holes: each cell scaled about its seed to the hole size, corners rounded.
         fraction = settings.hole_size / 100.0
