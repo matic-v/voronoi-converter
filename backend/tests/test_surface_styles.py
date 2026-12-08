@@ -353,7 +353,10 @@ def test_struts_run_no_further_under_the_openings_than_the_raw_lattice(meshes, s
         return out
 
     def supports(edges, *args, **kwargs):  # the struts as laid out for the skin
-        captured["attached"] = edges
+        # The first call only: after free ends are dropped the struts are held again
+        # (entry 177, review round 1), and those edges already hold the added struts.
+        if not captured.get("held"):
+            captured.update(attached=edges, held=True)
         return originals[3](edges, *args, **kwargs)
 
     (pipeline.interior_edges, pipeline.attach_edges_to_skin, pipeline._skin_field,
@@ -511,3 +514,91 @@ def test_a_strut_hanging_from_the_skin_alone_is_removed(meshes) -> None:
     # Just within FREE_END_VOXELS of the inner face (an anchor on a thinned skin) stays.
     on_face = np.array([[at(-15, depth + 0.9 * FREE_END_VOXELS * 0.5), at(-16, 3.0)]])
     assert drop_free_ends(on_face, body, skin_depth)[1] == 0
+
+
+def test_a_leg_resting_on_the_floor_still_holds_its_node(meshes) -> None:
+    """The self-supporting pass counts a strut end within a strut radius below the skin's
+    inner face as resting on the skin; the free-end step does not. A leg ending there
+    that held a node up is dropped, and the struts are then held again, as in generate:
+    the node gets a drop straight down into the floor and nothing is left unheld."""
+    from voronoi_engine import supports
+    from voronoi_engine.skin_attach import drop_free_ends
+
+    mesh = meshes["cube_50"]
+    lo, hi = np.asarray(mesh.info.bounds_min), np.asarray(mesh.info.bounds_max)
+    body = BodyField(mesh.vertices, mesh.faces, Grid.for_bounds(lo, hi, 0.5))
+    body.ensure_depth(12.0)
+    depth, r = 2.0, 0.75
+    skin_value = lambda p: np.maximum(body.sample(p), -(body.sample(p) + depth))  # noqa: E731
+    leg_end = np.array([0.0, 0.0, lo[2] + depth + 0.5 * r])  # resting by the supports' rule
+    node = np.array([0.0, 0.0, lo[2] + 15.0])
+    tops = [np.array([x, 0.0, hi[2] - 1.0]) for x in (-5.0, 5.0)]
+    edges = np.array([[leg_end, node]] + [[node, t] for t in tops])
+    kw = dict(overhang_deg=45.0, max_bridge=10.0, reach=30.0, strut_radius=r,
+              skin_depth=depth, bed_z=lo[2], skin_value=skin_value)
+    held, _ = supports.make_self_supporting(edges, body, **kw)
+    assert len(held) == 3  # the leg rests on the floor: nothing to add
+    dropped, n = drop_free_ends(held, body, lambda p: np.full(len(p), depth))
+    assert n == 1
+    again, report = supports.make_self_supporting(dropped, body, **kw)
+    assert report.added_drops == 1
+    leg = [e for e in again if np.allclose(e[0], node) or np.allclose(e[1], node)]
+    low = min(min(e[0][2], e[1][2]) for e in leg)
+    assert low < lo[2] + depth  # down into the floor's skin material
+    assert drop_free_ends(again, body, lambda p: np.full(len(p), depth))[1] == 0
+    _, check = supports._one_pass(again, body, **kw)
+    assert check.added_struts == check.added_drops == check.removed_nodes == 0
+
+
+def test_a_strut_end_in_skin_material_at_an_edge_is_not_free(meshes) -> None:
+    """The skin's inner face is drawn with the blurred distance (BodyField.inner), which at
+    a convex edge lies deeper than the exact one. A strut end there in skin material is
+    not free, though the exact distance puts it below the inner face."""
+    from voronoi_engine.skin_attach import FREE_END_VOXELS, drop_free_ends
+
+    mesh = meshes["cube_50"]
+    lo, hi = np.asarray(mesh.info.bounds_min), np.asarray(mesh.info.bounds_max)
+    h, depth = 0.5, 2.0
+    body = BodyField(mesh.vertices, mesh.faces, Grid.for_bounds(lo, hi, h))
+    body.ensure_depth(12.0)
+    # Along the bisector of the edge x = lo, z = hi, at mid-y: find a point in skin
+    # material by the blurred distance but more than the margin below by the exact one.
+    t = np.linspace(0.5, 6.0, 400)
+    line = np.column_stack([lo[0] + t, np.zeros_like(t), hi[2] - t])
+    exact, blurred = -body.sample(line), -body.sample_inner(line)
+    margin = FREE_END_VOXELS * h
+    pick = np.flatnonzero((exact > depth + margin) & (blurred < depth))
+    assert len(pick)  # the blur moves the inner face there
+    end = line[pick[len(pick) // 2]]
+    deep = np.array([0.0, 0.0, 25.0])
+    edges = np.array([[end, deep]] + [[deep, np.array([x, 0.0, hi[2] - 1.0])] for x in (-5.0, 5.0)])
+    out, n = drop_free_ends(edges, body, lambda p: np.full(len(p), depth))
+    assert n == 0 and np.array_equal(out, edges)
+
+
+@pytest.mark.parametrize("surface", ["perforated", "rib_lattice"])
+def test_struts_stay_self_supporting_after_free_ends_go(meshes, monkeypatch, surface) -> None:
+    """On generated self-supporting parts, the final struts need nothing more from the
+    self-supporting pass: dropping free ends never leaves a node unheld."""
+    from voronoi_engine import supports
+
+    calls, final = [], {}
+    real_hold, real_eval = pipeline.make_self_supporting, pipeline.make_evaluator
+
+    def hold(edges, body, **kw):
+        calls.append((body, kw))
+        return real_hold(edges, body, **kw)
+
+    def evaluator(edges, *a, **k):
+        final["edges"] = edges
+        return real_eval(edges, *a, **k)
+
+    monkeypatch.setattr(pipeline, "make_self_supporting", hold)
+    monkeypatch.setattr(pipeline, "make_evaluator", evaluator)
+    for name in ("cube_50", "bracket_100"):
+        calls.clear()
+        generate(meshes[name], Settings(surface_style=surface, self_supporting=True,
+                                        strut_diameter=4.0), "preview")
+        body, kw = calls[-1]
+        _, check = supports._one_pass(final["edges"], body, **kw)
+        assert check.added_struts == check.added_drops == check.removed_nodes == 0, name

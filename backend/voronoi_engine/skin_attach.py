@@ -197,12 +197,18 @@ def drop_free_ends(edges: np.ndarray, body: BodyField, skin_depth) -> tuple[np.n
     """Return (edges, number dropped): struts at a node that has no other strut and lies
     more than FREE_END_VOXELS below the skin's inner face (`skin_depth(points)`, the local
     depth), repeated until none is left, so a chain hanging from the skin goes back to the
-    nearest joint. Such an end carries nothing and shows as a round knob in an opening."""
+    nearest joint. Such an end has nothing else on it and shows as a round knob in an
+    opening. Where it was the leg a node above stood on (the self-supporting pass counts
+    an end within a strut radius below the inner face as resting on the skin), the caller
+    makes the struts self-supporting again. Depth is measured with the blurred distance
+    (BodyField.sample_inner), with which the skin's inner face is drawn."""
     if len(edges) == 0:
         return edges, 0
     nodes, index = np.unique(np.round(edges.reshape(-1, 3), 5), axis=0, return_inverse=True)
     pair = index.reshape(-1, 2)
-    free = -body.sample(nodes) > skin_depth(nodes) + FREE_END_VOXELS * body.grid.h
+    # The blurred distance, as the skin's inner face is drawn with it (BodyField.inner):
+    # with the exact one, nodes in skin material near convex edges counted as below it.
+    free = -body.sample_inner(nodes) > skin_depth(nodes) + FREE_END_VOXELS * body.grid.h
     gone = np.zeros(len(pair), dtype=bool)
     while True:
         valence = np.bincount(pair[~gone].reshape(-1), minlength=len(nodes))

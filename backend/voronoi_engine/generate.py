@@ -91,6 +91,10 @@ class GenerationResult:
 _NO_STRUTS_LEFT = ("No struts are left inside the part: the skin takes up all the room the "
                    "struts had, so the result is the skin only. Use a smaller interior cell "
                    "size or a thinner skin.")
+_NO_STRUTS_FREE_ENDS = ("No struts are left inside the part: every strut ended below the "
+                        "skin with nothing else holding it, so the result is the skin only. Use "
+                        "a smaller interior cell size or a thinner skin.")
+FREE_END_ROUNDS = 3  # free ends dropped and the struts held again, at most this often
 _NO_STRUTS_SELF_SUPPORTING = ("No struts are left once they are made self-supporting, so the "
                               "result is the skin only. Use a smaller interior cell size, or "
                               "raise Max overhang angle or Max bridge length.")
@@ -216,9 +220,8 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
             elif attached == 0:
                 warnings.append("No strut reaches the skin: the interior lattice is not "
                                 "connected to it. Use a smaller interior cell size.")
-        if settings.self_supporting and len(edges):
-            # Every node held from below, no long flat bridges (print without supports).
-            job.report(0.44, "Making the struts self-supporting")
+        def hold(edges: np.ndarray) -> np.ndarray:
+            """Every node held from below, no long flat bridges (print without supports)."""
             edges, support = make_self_supporting(
                 edges, body, overhang_deg=settings.overhang_angle, max_bridge=settings.max_bridge,
                 reach=settings.interior_cell_size * cell_range[1] * settings.cell_stretch,
@@ -231,11 +234,13 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
                 skin_value=None if skin is None else (
                     lambda points, skin=skin: ndimage.map_coordinates(
                         skin, grid.to_index(points).T, order=1, mode="nearest")))
-            if support.unsupported:
-                warnings.append(
-                    f"{support.unsupported} strut node(s) could not be held from below (nothing "
-                    "under them inside the part) and will need support when printing. A skin, a "
-                    "solid base or another bed face avoids this.")
+            unsupported[0] = support.unsupported
+            return edges
+
+        unsupported = [0]
+        if settings.self_supporting and len(edges):
+            job.report(0.44, "Making the struts self-supporting")
+            edges = hold(edges)
             if len(edges) == 0:
                 if skin is None:
                     raise GenerationError(
@@ -247,9 +252,21 @@ def generate(mesh: LoadedMesh, settings: Settings, mode: Mode = "preview",
             def inner_face(points: np.ndarray) -> np.ndarray:
                 return nominal * grading.thickness_scale(points) + sample_extra(extra, grid, points)
 
-            edges, _ = drop_free_ends(edges, body, inner_face)
+            for _ in range(FREE_END_ROUNDS):
+                edges, dropped = drop_free_ends(edges, body, inner_face)
+                if dropped == 0 or not settings.self_supporting or len(edges) == 0:
+                    break
+                # A dropped strut may have been the leg a node above stood on: hold the
+                # struts again (supports counts an end within a strut radius below the
+                # skin's inner face as resting on it; this step does not).
+                edges = hold(edges)
             if len(edges) == 0:
-                warnings.append(_NO_STRUTS_LEFT)
+                warnings.append(_NO_STRUTS_FREE_ENDS)
+        if unsupported[0]:
+            warnings.append(
+                f"{unsupported[0]} strut node(s) could not be held from below (nothing "
+                "under them inside the part) and will need support when printing. A skin, a "
+                "solid base or another bed face avoids this.")
         # Radius at both ends of every strut (it tapers linearly when thickness is graded).
         end_radius = radius * grading.thickness_scale(edges.reshape(-1, 3)).reshape(-1, 2)
         evaluator = make_evaluator(edges, end_radius, blend, h)  # None without struts
